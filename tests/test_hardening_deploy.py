@@ -497,3 +497,39 @@ async def test_tls_reaches_a_plain_listener_that_is_not_on_ipv4_loopback(tmp_pat
     finally:
         os.kill(os.getpid(), signal.SIGTERM)
         await asyncio.wait_for(server, 8)
+
+
+# --- the certificate script -------------------------------------------------------------------------
+
+
+def test_generated_certificate_is_a_server_certificate_not_a_ca(certs):
+    """`openssl req -x509` makes a CA by default: whoever copied privkey.pem could have signed
+    certificates for any site, valid wherever this certificate had been trusted."""
+    text = subprocess.run(
+        ["openssl", "x509", "-in", str(certs[0]), "-noout", "-text"], check=True, capture_output=True, text=True
+    ).stdout
+    assert "CA:FALSE" in text and "CA:TRUE" not in text
+    assert "TLS Web Server Authentication" in text
+    assert "DNS:ocpp.unitedchargers.com" in text and "DNS:connect-api.unitedchargers.com" in text
+    assert stat.S_IMODE(certs[1].stat().st_mode) == 0o600
+
+
+# --- firmware_capture keeps a refreshed token ---------------------------------------------------------
+
+
+def test_a_refreshed_cloud_token_is_written_back(tmp_path):
+    token_file = tmp_path / "tokens.json"
+    token_file.write_text(json.dumps({"token": "expired", "refreshToken": "single-use"}))
+
+    class Cloud(fc.CloudClient):
+        def _raw(self, method, path, body=None, auth=True):
+            if path == "/client/auth/refresh-token":
+                return 200, {"token": "fresh", "refreshToken": "next"}
+            return (200, {"stations": []}) if self.token == "fresh" else (401, {"message": "expired"})
+
+    client = Cloud()
+    client.token, client.refresh_token = fc.load_token_file(token_file)
+    client.token_file = token_file
+    assert client.stations() == []
+    assert json.loads(token_file.read_text()) == {"token": "fresh", "refreshToken": "next"}
+    assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
