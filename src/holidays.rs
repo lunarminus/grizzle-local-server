@@ -18,9 +18,10 @@
 //! day of that holiday); `extraDates` adds one-off dates. `priceKW` is an optional flat price that
 //! replaces every rate zone on a holiday.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use indexmap::IndexMap;
 use jiff::civil::Date;
 use jiff::ToSpan;
 use serde::{Deserialize, Serialize};
@@ -147,11 +148,6 @@ fn decode(country: &Country, calendar: usize, year: i32) -> Option<Vec<Entry>> {
 
 type CacheKey = (String, Option<String>, bool, i32);
 
-struct Cache {
-    entries: HashMap<CacheKey, (u64, Arc<Vec<Entry>>)>,
-    clock: u64,
-}
-
 /// One year of a country's (or one of its subdivisions') calendar, sorted by day.
 ///
 /// `None` for a country or subdivision the table doesn't have; an empty list for a year outside it.
@@ -164,23 +160,20 @@ pub fn year(code: &str, subdivision: Option<&str>, observed: bool, year: i32) ->
     if !(first_year()..=last_year()).contains(&year) {
         return Some(Arc::new(Vec::new()));
     }
-    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+    // In order of use: the calendar asked for longest ago is first, and is the one to go.
+    static CACHE: Mutex<Option<IndexMap<CacheKey, Arc<Vec<Entry>>>>> = Mutex::new(None);
     let key: CacheKey = (code.to_string(), subdivision.map(str::to_string), observed, year);
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let cache = guard.get_or_insert_with(|| Cache { entries: HashMap::new(), clock: 0 });
-    cache.clock += 1;
-    let now = cache.clock;
-    if let Some((used, entries)) = cache.entries.get_mut(&key) {
-        *used = now;
-        return Some(entries.clone());
+    let cache = guard.get_or_insert_default();
+    if let Some(entries) = cache.shift_remove(&key) {
+        cache.insert(key, entries.clone());
+        return Some(entries);
     }
     let entries = Arc::new(decode(country, position * 2 + usize::from(observed), year)?);
-    if cache.entries.len() >= CACHE_SIZE {
-        if let Some(oldest) = cache.entries.iter().min_by_key(|(_, (used, _))| *used).map(|(key, _)| key.clone()) {
-            cache.entries.remove(&oldest);
-        }
+    if cache.len() >= CACHE_SIZE {
+        cache.shift_remove_index(0);
     }
-    cache.entries.insert(key, (now, entries.clone()));
+    cache.insert(key, entries.clone());
     Some(entries)
 }
 
