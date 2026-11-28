@@ -14,26 +14,21 @@ network and no Python to answer "is this day a holiday".
 Run it again after updating ``holidays`` in requirements.txt (CI's --check says when), and
 before LAST_YEAR comes within a few years.
 
-File layout (integers are unsigned LEB128 unless noted; strings are length-prefixed UTF-8):
+File layout: a line of JSON, then every country's table, zlib-compressed, one after another in the
+order the line lists them. All JSON is compact and in UTF-8.
 
-    "GZH1"  u16le first_year  u16le last_year  string holidays_version
-    n_countries, then per country (sorted by code):
-        string code
-        n_subdivisions, then per subdivision: string code, string display_name
-        blob_length                      # bytes of this country's blob in the data section
-    data section: the countries' blobs one after another, each zlib-compressed
+    {"first_year": .., "last_year": .., "version": holidays_version,
+     "countries": [{"code": .., "subdivisions": [[code, display_name], ..], "length": bytes_of_its_table}, ..]}
 
-    A country's blob, decompressed:
-        n_names, then each name as a string
-        n_sets, then each set as ceil(n_calendars / 8) bytes: bit (subdivision_index * 2 + observed)
-            says the calendar is in the set. subdivision_index 0 is the country as a whole, the
-            subdivisions follow in the order listed above; n_calendars = (1 + n_subdivisions) * 2.
-        per year, first_year..last_year:
-            n_entries, then per entry, sorted by day:
-                day_delta      # days since the previous entry's day (the first: since 1 January)
-                name_index
-                key_index + 1  # 0: the key is the name
-                set_index
+    A country's table, decompressed, is lines of JSON: one of names and sets, then one per year,
+    first_year..last_year, with that year's entries sorted by day:
+        {"names": [name, ..], "sets": [[byte, ..], ..]}
+        [[day_delta, name_index, key_index + 1, set_index], ..]
+        ..
+    A set is ceil(n_calendars / 8) bytes: bit (subdivision_index * 2 + observed) says the calendar is
+    in the set. subdivision_index 0 is the country as a whole, the subdivisions follow in the order
+    listed above; n_calendars = (1 + n_subdivisions) * 2. day_delta is the days since the previous
+    entry's day (the first: since 1 January); a key_index + 1 of 0 says the key is the name.
 
 An entry is one row of what the Python server's ``holiday_calendar._year`` returned: the day, the
 name shown for it, and the "key": the holiday's own name, which an observed day ("Christmas Day
@@ -45,7 +40,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import struct
 import sys
 import warnings
 import zlib
@@ -93,21 +87,8 @@ def calendar(country: str, subdivision: str | None, observed: bool) -> dict[int,
     return out
 
 
-def varint(value: int) -> bytes:
-    out = bytearray()
-    while True:
-        byte = value & 0x7F
-        value >>= 7
-        if value:
-            out.append(byte | 0x80)
-        else:
-            out.append(byte)
-            return bytes(out)
-
-
-def string(text: str) -> bytes:
-    raw = text.encode("utf-8")
-    return varint(len(raw)) + raw
+def compact(value) -> bytes:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 def country_blob(code: str, subdivisions: list[tuple[str, str]], dump=None) -> bytes:
@@ -131,44 +112,30 @@ def country_blob(code: str, subdivisions: list[tuple[str, str]], dump=None) -> b
             names.setdefault(text, len(names))
         sets.setdefault(mask, len(sets))
     set_bytes = (len(calendars) + 7) // 8
-    out = bytearray(varint(len(names)))
-    for name in names:
-        out += string(name)
-    out += varint(len(sets))
-    for mask in sets:
-        out += mask.to_bytes(set_bytes, "little")
     by_year: dict[int, list[tuple[date, str, str, int]]] = {}
     for (year, day, name, key), mask in members.items():
         by_year.setdefault(year, []).append((day, name, key, mask))
+    lines = [{"names": list(names), "sets": [list(mask.to_bytes(set_bytes, "little")) for mask in sets]}]
     for year in range(FIRST_YEAR, LAST_YEAR + 1):
-        rows = sorted(by_year.get(year, []))
-        out += varint(len(rows))
+        rows = []
         previous = 0
-        for day, name, key, mask in rows:
+        for day, name, key, mask in sorted(by_year.get(year, [])):
             ordinal = day.timetuple().tm_yday - 1
-            out += varint(ordinal - previous)
+            rows.append([ordinal - previous, names[name], 0 if key == name else names[key] + 1, sets[mask]])
             previous = ordinal
-            out += varint(names[name])
-            out += varint(0 if key == name else names[key] + 1)
-            out += varint(sets[mask])
-    return bytes(out)
+        lines.append(rows)
+    return b"\n".join(map(compact, lines))
 
 
 def build(dump=None) -> bytes:
-    index = bytearray()
+    listing = []
     data = bytearray()
-    listing = countries()
-    index += varint(len(listing))
-    for code, subdivisions in listing:
+    for code, subdivisions in countries():
         blob = zlib.compress(country_blob(code, subdivisions, dump), 9)
-        index += string(code)
-        index += varint(len(subdivisions))
-        for sub, name in subdivisions:
-            index += string(sub) + string(name)
-        index += varint(len(blob))
+        listing.append({"code": code, "subdivisions": subdivisions, "length": len(blob)})
         data += blob
-    header = b"GZH1" + struct.pack("<HH", FIRST_YEAR, LAST_YEAR) + string(holidays.__version__)
-    return bytes(header + index + data)
+    index = {"first_year": FIRST_YEAR, "last_year": LAST_YEAR, "version": holidays.__version__, "countries": listing}
+    return compact(index) + b"\n" + bytes(data)
 
 
 def main() -> int:

@@ -3,9 +3,9 @@
 //! The dates are not computed here. `tools/gen_holidays.py` works them out with the Python
 //! `holidays` package, for every country and subdivision (state, province, …) it supports, and
 //! writes them into `holidays.bin`, which is built into this binary: 250 countries, with and
-//! without observed days, for the years in [`first_year`]..=[`last_year`]. The file's layout is
-//! described at the top of that script. Nothing is read from disk or the network at run time, and
-//! a country's table is only unpacked when a station uses it.
+//! without observed days, for the years in [`first_year`]..=[`last_year`]. The file's layout (JSON,
+//! each country's table compressed) is described at the top of that script. Nothing is read from
+//! disk or the network at run time, and a country's table is only unpacked when a station uses it.
 //!
 //! A station keeps its own settings:
 //!
@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{Datelike, Duration, NaiveDate};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::value::{clip, get, parse_float, to_text, truthy, Object};
@@ -34,25 +34,36 @@ pub const MAX_EXTRA_DATES: usize = 500;
 /// Unpacked calendars kept in memory: (country, subdivision, observed, year) each.
 const CACHE_SIZE: usize = 64;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// In the data, a subdivision is a list: its code, then its name.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Subdivision {
     pub code: String,
     pub name: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize)]
 pub struct Country {
     pub code: String,
     pub subdivisions: Vec<Subdivision>,
-    /// This country's compressed table within the data.
+    /// How many bytes this country's compressed table takes within the data.
+    length: usize,
+    #[serde(skip)]
     blob: &'static [u8],
 }
 
+#[derive(Deserialize)]
 struct Index {
     first_year: i32,
     last_year: i32,
     version: String,
     countries: Vec<Country>,
+}
+
+/// The first line of a country's table. A line per year follows: see [`decode`].
+#[derive(Deserialize)]
+struct Table {
+    names: Vec<Arc<str>>,
+    sets: Vec<Vec<u8>>,
 }
 
 /// One day of a calendar. `key` is the holiday's own name, which an observed day shares with the
@@ -64,62 +75,13 @@ pub struct Entry {
     pub key: Arc<str>,
 }
 
-struct Reader<'a> {
-    bytes: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn varint(&mut self) -> Option<usize> {
-        let mut value = 0usize;
-        for shift in (0..64).step_by(7) {
-            let byte = *self.bytes.get(self.at)?;
-            self.at += 1;
-            value |= usize::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return Some(value);
-            }
-        }
-        None
-    }
-
-    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
-        let slice = self.bytes.get(self.at..self.at.checked_add(count)?)?;
-        self.at += count;
-        Some(slice)
-    }
-
-    fn string(&mut self) -> Option<&'a str> {
-        let length = self.varint()?;
-        std::str::from_utf8(self.take(length)?).ok()
-    }
-}
-
 fn read_index(data: &'static [u8]) -> Option<Index> {
-    let mut reader = Reader { bytes: data, at: 0 };
-    if reader.take(4)? != b"GZH1" {
-        return None;
+    let (line, mut tables) = data.split_at(data.iter().position(|byte| *byte == b'\n')? + 1);
+    let mut index: Index = serde_json::from_slice(line).ok()?;
+    for country in &mut index.countries {
+        (country.blob, tables) = tables.split_at_checked(country.length)?;
     }
-    let years = reader.take(4)?;
-    let first_year = i32::from(u16::from_le_bytes([years[0], years[1]]));
-    let last_year = i32::from(u16::from_le_bytes([years[2], years[3]]));
-    let version = reader.string()?.to_string();
-    let mut listed = Vec::new();
-    for _ in 0..reader.varint()? {
-        let code = reader.string()?.to_string();
-        let mut subdivisions = Vec::new();
-        for _ in 0..reader.varint()? {
-            let code = reader.string()?.to_string();
-            let name = reader.string()?.to_string();
-            subdivisions.push(Subdivision { code, name });
-        }
-        listed.push((code, subdivisions, reader.varint()?));
-    }
-    let mut countries = Vec::with_capacity(listed.len());
-    for (code, subdivisions, length) in listed {
-        countries.push(Country { code, subdivisions, blob: reader.take(length)? });
-    }
-    (reader.at == data.len()).then_some(Index { first_year, last_year, version, countries })
+    tables.is_empty().then_some(index)
 }
 
 fn index() -> &'static Index {
@@ -156,36 +118,25 @@ fn country(code: &str) -> Option<&'static Country> {
 /// Unpack one year of one calendar from a country's table.
 fn decode(country: &Country, calendar: usize, year: i32) -> Option<Vec<Entry>> {
     let raw = miniz_oxide::inflate::decompress_to_vec_zlib(country.blob).ok()?;
-    let mut reader = Reader { bytes: &raw, at: 0 };
-    let mut names = Vec::new();
-    for _ in 0..reader.varint()? {
-        names.push(reader.string()?);
-    }
-    let set_bytes = ((1 + country.subdivisions.len()) * 2).div_ceil(8);
-    let mut sets = Vec::new();
-    for _ in 0..reader.varint()? {
-        sets.push(reader.take(set_bytes)?);
-    }
-    let index = index();
+    let mut lines = raw.split(|byte| *byte == b'\n');
+    let table: Table = serde_json::from_slice(lines.next()?).ok()?;
+    // The year's entries. Each: the days since the entry before it (the first: since 1 January),
+    // the index of its name, the index of its key plus one (0: the key is the name), the index of
+    // the set of calendars that have it.
+    let line = lines.nth(usize::try_from(year - first_year()).ok()?)?;
+    let rows: Vec<[usize; 4]> = serde_json::from_slice(line).ok()?;
     let mut entries = Vec::new();
-    for current in index.first_year..=index.last_year {
-        let count = reader.varint()?;
-        let mut day_of_year = 0;
-        for _ in 0..count {
-            day_of_year += reader.varint()?;
-            let name = *names.get(reader.varint()?)?;
-            let key = match reader.varint()? {
-                0 => name,
-                other => *names.get(other - 1)?,
-            };
-            let set = sets.get(reader.varint()?)?;
-            if current == year && set[calendar / 8] & (1 << (calendar % 8)) != 0 {
-                let day = NaiveDate::from_yo_opt(year, u32::try_from(day_of_year).ok()? + 1)?;
-                entries.push(Entry { day, name: Arc::from(name), key: Arc::from(key) });
-            }
-        }
-        if current == year {
-            break;
+    let mut day_of_year = 0;
+    for [delta, name, key, set] in rows {
+        day_of_year += delta;
+        let name = table.names.get(name)?;
+        let key = match key {
+            0 => name,
+            other => table.names.get(other - 1)?,
+        };
+        if table.sets.get(set)?.get(calendar / 8)? & (1 << (calendar % 8)) != 0 {
+            let day = NaiveDate::from_yo_opt(year, u32::try_from(day_of_year).ok()? + 1)?;
+            entries.push(Entry { day, name: name.clone(), key: key.clone() });
         }
     }
     Some(entries)
