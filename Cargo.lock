@@ -267,6 +267,7 @@ dependencies = [
  "serde_json",
  "socket2",
  "tempfile",
+ "thiserror",
  "tokio",
  "tokio-openssl",
  "tokio-tungstenite",

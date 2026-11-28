@@ -142,7 +142,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
 pub struct ReplyNotSent;
 
 /// A CallError received from the charger, or a call that timed out or could not be sent.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Shown as `code: description`, or as the code alone when there is no description.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[error("{code}{}{description}", if .description.is_empty() { "" } else { ": " })]
 pub struct OcppError {
     pub code: String,
     pub description: String,
@@ -159,18 +162,6 @@ impl OcppError {
         OcppError { code: printable(code, 64), description: printable(description, 300), details }
     }
 }
-
-impl fmt::Display for OcppError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.description.is_empty() {
-            write!(f, "{}", self.code)
-        } else {
-            write!(f, "{}: {}", self.code, self.description)
-        }
-    }
-}
-
-impl std::error::Error for OcppError {}
 
 /// Why a handler did not answer a charger's Call with a result.
 #[derive(Debug, Clone, PartialEq)]
