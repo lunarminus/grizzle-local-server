@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -65,7 +65,7 @@ pub fn logged(needle: &str) -> Vec<String> {
 /// The settings the tests run a server with: the environment given by `pairs` on top of a
 /// sign-in of [`EMAIL`] / [`PASSWORD`], a tick every second, loopback only, a port of its own,
 /// no TLS, and the waits that only exist for real hardware cut short.
-pub fn settings(dir: &std::path::Path, pairs: &[(&str, &str)]) -> Settings {
+pub fn settings(dir: &Path, pairs: &[(&str, &str)]) -> Settings {
     let mut all = vec![
         ("GRIZZLE_API_EMAIL", EMAIL),
         ("GRIZZLE_API_PASSWORD", PASSWORD),
@@ -81,6 +81,25 @@ pub fn settings(dir: &std::path::Path, pairs: &[(&str, &str)]) -> Settings {
     settings.credential_rounds = 1000; // deliberately slow in production; not what is being tested
     settings.boot_delay = Duration::from_millis(100);
     settings
+}
+
+/// Put a state.json where a server or controller started on `dir` will find it; the data directory.
+pub fn write_state(dir: &Path, state: &str) -> PathBuf {
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("state.json"), state).unwrap();
+    data
+}
+
+/// A controller on its own, with nothing listening: for tests that call its handlers directly.
+pub fn controller(dir: &Path, pairs: &[(&str, &str)]) -> Arc<Controller> {
+    Controller::open(Arc::new(settings(dir, pairs))).unwrap()
+}
+
+/// Nothing in the log lines that contain `needle` (a charger's serial, say) is an error.
+pub fn no_failures(needle: &str) {
+    let bad: Vec<String> = logged(needle).into_iter().filter(|line| line.contains(" ERROR ")).collect();
+    assert!(bad.is_empty(), "{bad:?}");
 }
 
 /// What came back from an HTTP request.
@@ -168,9 +187,7 @@ impl TestServer {
 
     /// A server configured by these environment variables (on top of the tests' defaults).
     pub async fn with(pairs: &[(&str, &str)]) -> TestServer {
-        let dir = Arc::new(tempfile::tempdir().unwrap());
-        let settings = settings(dir.path(), pairs);
-        TestServer::with_settings(dir, settings).await
+        start_in(&Arc::new(tempfile::tempdir().unwrap()), pairs).await
     }
 
     /// A server over an existing directory (a restart), or with settings a test has adjusted.
@@ -295,6 +312,23 @@ impl Drop for TestServer {
     fn drop(&mut self) {
         drop(self.stop.take());
     }
+}
+
+/// A server over `dir`, as after a restart, configured by these environment variables.
+pub async fn start_in(dir: &Arc<TempDir>, pairs: &[(&str, &str)]) -> TestServer {
+    TestServer::with_settings(dir.clone(), settings(dir.path(), pairs)).await
+}
+
+/// A server that starts on this state.json: what an earlier run, or an older version, left behind.
+pub async fn server_on(state: Value, pairs: &[(&str, &str)]) -> TestServer {
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    write_state(dir.path(), &state.to_string());
+    start_in(&dir, pairs).await
+}
+
+/// The station as it would be written to state.json right now.
+pub fn stored(server: &TestServer, serial: &str) -> Value {
+    server.state()["stations"][serial].clone()
 }
 
 trait Socket: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -567,6 +601,11 @@ impl Drop for RawCharger {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// A charger connected as `serial`, presenting no credentials at all.
+pub async fn charger(server: &TestServer, serial: &str) -> RawCharger {
+    RawCharger::connect(server, serial, None).await.expect("the charger is admitted")
 }
 
 fn now_iso() -> String {

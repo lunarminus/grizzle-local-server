@@ -22,7 +22,7 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use serde_json::{json, Value};
 
-use support::{settings, FakeCharger, FakeOptions, TestServer};
+use support::{FakeCharger, FakeOptions, TestServer};
 
 fn denver_zone() -> TimeZone {
     grizzle_local::zone::named("America/Denver").unwrap()
@@ -87,7 +87,7 @@ fn close(actual: &Value, expected: f64) -> bool {
 /// A controller on its own, with nothing listening, that knows one station: for tests that call
 /// its handlers directly.
 fn controller(dir: &tempfile::TempDir, serial: &str) -> Arc<Controller> {
-    let controller = Controller::open(Arc::new(settings(dir.path(), &[]))).unwrap();
+    let controller = support::controller(dir.path(), &[]);
     add_station(&controller, serial);
     controller
 }
@@ -516,7 +516,7 @@ async fn handshake_and_auth_key_recorded() {
 async fn empty_or_missing_auth_key_does_not_wipe_captured_key() {
     const SERIAL: &str = "GRD-L0000TEST2";
     let dir = tempfile::tempdir().unwrap();
-    let controller = Controller::open(Arc::new(settings(dir.path(), &[]))).unwrap();
+    let controller = support::controller(dir.path(), &[]);
     let limits = &controller.settings;
     let conn = Arc::new(Connection::new(SERIAL, limits.rate_burst, limits.rate_per_second, limits.call_timeout));
     let key = || controller.lock().stations[SERIAL].ocpp_auth_key.clone();

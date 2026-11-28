@@ -5,7 +5,6 @@ mod support;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,11 +17,13 @@ use grizzle_local::controller::{station_tz, Token};
 use grizzle_local::schedules::{normalize_zone, zone_id};
 use grizzle_local::state::{Station, MAX_CONNECTORS, MAX_CURRENT, MAX_ZONES};
 use serde_json::{json, Value};
-use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use support::{capture_logs, logged, settings, wait_until, HttpResponse, RawCharger, TestServer, EMAIL, PASSWORD};
+use support::{
+    capture_logs, logged, no_failures, settings, start_in, stored, wait_until, write_state, HttpResponse, RawCharger,
+    TestServer, EMAIL, PASSWORD,
+};
 
 const LOGIN: &str = "/client/auth/login";
 const REFRESH: &str = "/client/auth/refresh-token";
@@ -44,11 +45,6 @@ fn client(serial: &str, tail: &str) -> String {
 
 fn local(serial: &str, tail: &str) -> String {
     format!("/local/stations/{serial}/{tail}")
-}
-
-/// The station as it would be saved.
-fn saved(server: &TestServer, serial: &str) -> Value {
-    server.state()["stations"][serial].clone()
 }
 
 fn tokens(server: &TestServer) -> BTreeMap<String, Token> {
@@ -94,19 +90,6 @@ async fn refresh(server: &TestServer, refresh_token: &Value) -> u16 {
 /// The status of listing the stations with this token.
 async fn listing(server: &TestServer, token: &str) -> u16 {
     server.get("/client/stations", Some(token)).await.status
-}
-
-/// Put a state.json where a server started on `dir` finds it; the data directory.
-fn write_state(dir: &Path, state: &str) -> PathBuf {
-    let data = dir.join("data");
-    fs::create_dir(&data).unwrap();
-    fs::write(data.join("state.json"), state).unwrap();
-    data
-}
-
-/// A server over `dir`, as after a restart, configured by these environment variables.
-async fn start_in(dir: &Arc<TempDir>, pairs: &[(&str, &str)]) -> TestServer {
-    TestServer::with_settings(dir.clone(), settings(dir.path(), pairs)).await
 }
 
 // Signing in.
@@ -444,7 +427,7 @@ async fn good_query_parameters_still_work() {
 async fn bad_bodies_are_400_and_change_nothing() {
     const SERIAL: &str = "GRD-API-BODIES";
     let (server, token) = station(SERIAL).await;
-    let before = saved(&server, SERIAL);
+    let before = stored(&server, SERIAL);
     let long_action = json!({"action": "x".repeat(100)}).to_string();
     let too_many_dates = json!({"extraDates": vec![json!({"date": "2026-12-24"}); 501]}).to_string();
     // The bodies are text because a client can send NaN and Infinity, which are not JSON.
@@ -509,7 +492,7 @@ async fn bad_bodies_are_400_and_change_nothing() {
             let response = raw(&server, method, &path, &token, body).await;
             assert_eq!(response.status, 400, "{method} {path} {body:.80} -> {}", response.body);
             assert!(response.json().get("message").is_some(), "{method} {path} {body:.80}");
-            assert_eq!(saved(&server, SERIAL), before, "{method} {path} {body:.80}");
+            assert_eq!(stored(&server, SERIAL), before, "{method} {path} {body:.80}");
         }
     }
 }
@@ -531,7 +514,7 @@ async fn settings_are_validated_before_anything_is_applied() {
     // every later BootNotification fail.
     const SERIAL: &str = "GRD-API-SETTINGS";
     let (server, token) = station(SERIAL).await;
-    let before = saved(&server, SERIAL);
+    let before = stored(&server, SERIAL);
     let patches = json!([
         {"connectorCount": 1_000_000}, {"connectorCount": MAX_CONNECTORS + 1}, {"connectorCount": 0},
         {"connectorCount": null}, {"connectorCount": "many"}, {"connectorCount": 2.5},
@@ -543,7 +526,7 @@ async fn settings_are_validated_before_anything_is_applied() {
         let body = merged(&json!({"displayName": "Renamed", "currency": "EUR"}), patch);
         let response = server.put(&local(SERIAL, "settings"), Some(&token), &body).await;
         assert_eq!(response.status, 400, "{patch}: {}", response.body);
-        assert_eq!(saved(&server, SERIAL), before, "{patch}"); // not even the valid fields of a refused request
+        assert_eq!(stored(&server, SERIAL), before, "{patch}"); // not even the valid fields of a refused request
     }
 }
 
@@ -558,7 +541,7 @@ async fn valid_settings_apply_together() {
     });
     let response = server.put(&path, Some(&token), &body).await;
     assert_eq!(response.status, 200, "{}", response.body);
-    let state = saved(&server, SERIAL);
+    let state = stored(&server, SERIAL);
     let expected = json!({
         "displayName": "Garage", "timezone": "America/Denver", "currency": "CAD", "connectorCount": 2,
         "modelLocked": true, "maxCurrent": 48, "minCurrent": 6, "dipSwitchCurrentLimit": 40,
@@ -568,10 +551,10 @@ async fn valid_settings_apply_together() {
     }
     assert_eq!(state["connectors"].as_object().unwrap().keys().collect::<Vec<_>>(), ["1", "2"]);
     assert_eq!(server.put(&path, Some(&token), &json!({"dipSwitchCurrentLimit": null})).await.status, 200);
-    assert_eq!(saved(&server, SERIAL).get("dipSwitchCurrentLimit"), Some(&Value::Null));
+    assert_eq!(stored(&server, SERIAL).get("dipSwitchCurrentLimit"), Some(&Value::Null));
     // Unknown or wrongly typed optional text is ignored, as before.
     assert_eq!(server.put(&path, Some(&token), &json!({"displayName": 5, "x": 1})).await.status, 200);
-    assert_eq!(saved(&server, SERIAL)["displayName"], "Garage");
+    assert_eq!(stored(&server, SERIAL)["displayName"], "Garage");
 }
 
 // Schedules and rate zones.
@@ -611,15 +594,14 @@ async fn an_invalid_zone_is_refused_and_not_stored() {
         for path in ["scheduleUpdate", "pricesByZoneUpdate"] {
             let response = raw(&server, "POST", &client(SERIAL, path), &token, body).await;
             assert_eq!(response.status, 400, "{body:.300} -> {}", response.body);
-            assert_eq!(saved(&server, SERIAL)["pricesByZone"], json!([]));
+            assert_eq!(stored(&server, SERIAL)["pricesByZone"], json!([]));
         }
     }
     // A tick evaluates the station's zones: wait for one, and it must have found nothing to complain about.
     server.controller().lock().stations[SERIAL].connectors.get_mut(&1).unwrap().is_active_by_schedule = None;
     let ticked = || server.controller().lock().stations[SERIAL].connectors[&1].is_active_by_schedule.is_some();
     wait_until("a tick", Duration::from_secs(4), ticked).await;
-    let errors: Vec<String> = logged(SERIAL).into_iter().filter(|line| line.contains(" ERROR ")).collect();
-    assert_eq!(errors, Vec::<String>::new());
+    no_failures(SERIAL);
 }
 
 #[tokio::test]
@@ -637,7 +619,7 @@ async fn zones_are_stored_normalised() {
     let response = server.post(&path, Some(&token), &json!({"price": sent})).await;
     assert_eq!(response.status, 200, "{}", response.body);
     let data = response.json();
-    let zone = saved(&server, SERIAL)["pricesByZone"][0].clone();
+    let zone = stored(&server, SERIAL)["pricesByZone"][0].clone();
     assert_eq!(zone, data["price"]);
     assert_eq!(data["_id"], zone["_id"]);
     assert_eq!(json!(zone_id(&zone["_id"]).unwrap()), zone["_id"]);
@@ -654,7 +636,7 @@ async fn zones_are_stored_normalised() {
     // An update merges into the zone and is validated as a whole; a refused update changes nothing.
     let update = json!({"price": {"_id": zone["_id"], "scheduleEnabled": true, "endHours": 20}});
     assert_eq!(server.post(&path, Some(&token), &update).await.status, 200);
-    let zones = saved(&server, SERIAL)["pricesByZone"].clone();
+    let zones = stored(&server, SERIAL)["pricesByZone"].clone();
     assert_eq!(zones.as_array().unwrap().len(), 1);
     let changed = &zones[0];
     assert_eq!(
@@ -663,7 +645,7 @@ async fn zones_are_stored_normalised() {
     );
     let update = json!({"price": {"_id": zone["_id"], "name": "Renamed", "endHours": 99}});
     assert_eq!(server.post(&path, Some(&token), &update).await.status, 400);
-    assert_eq!(saved(&server, SERIAL)["pricesByZone"], zones);
+    assert_eq!(stored(&server, SERIAL)["pricesByZone"], zones);
 }
 
 #[tokio::test]
@@ -676,12 +658,12 @@ async fn the_number_of_zones_is_bounded() {
         assert_eq!(server.post(&path, Some(&token), &json!({"price": zone})).await.status, 200);
     }
     assert_eq!(server.post(&path, Some(&token), &json!({"price": good_zone()})).await.status, 400);
-    let zones = saved(&server, SERIAL)["pricesByZone"].clone();
+    let zones = stored(&server, SERIAL)["pricesByZone"].clone();
     assert_eq!(zones.as_array().unwrap().len(), MAX_ZONES);
     // ...but the existing ones can still be changed.
     let update = json!({"price": {"_id": zones[0]["_id"], "name": "still editable"}});
     assert_eq!(server.post(&path, Some(&token), &update).await.status, 200);
-    assert_eq!(saved(&server, SERIAL)["pricesByZone"][0]["name"], "still editable");
+    assert_eq!(stored(&server, SERIAL)["pricesByZone"][0]["name"], "still editable");
 }
 
 #[test]

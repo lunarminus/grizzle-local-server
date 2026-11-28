@@ -16,12 +16,9 @@ use grizzle_local::state::{Station, MAX_CONFIG_KEYS, MAX_CONNECTORS};
 use grizzle_local::timeutil::parse_iso;
 use serde_json::{json, Value};
 
-use support::{capture_logs, logged, settings, wait_for, wait_until, RawCharger, TestServer};
-
-/// A charger connected as `serial`, presenting no credentials at all.
-async fn charger(server: &TestServer, serial: &str) -> RawCharger {
-    RawCharger::connect(server, serial, None).await.expect("the charger is admitted")
-}
+use support::{
+    capture_logs, charger, no_failures, server_on, settings, stored, wait_for, wait_until, RawCharger, TestServer,
+};
 
 /// A StatusNotification for connector 1, Available, with these fields changed.
 fn status(changes: Value) -> Value {
@@ -30,21 +27,10 @@ fn status(changes: Value) -> Value {
     payload
 }
 
-/// The station as it would be written to state.json right now.
-fn stored(server: &TestServer, serial: &str) -> Value {
-    server.state()["stations"][serial].clone()
-}
-
 fn keys(object: &Value) -> Vec<&str> {
     let mut keys: Vec<&str> = object.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
     keys
-}
-
-/// Nothing about this charger was logged as an error.
-fn no_failures(serial: &str) {
-    let bad: Vec<String> = logged(serial).into_iter().filter(|line| line.contains(" ERROR ")).collect();
-    assert!(bad.is_empty(), "{bad:?}");
 }
 
 /// Let the controller's loop (once a second) go round a couple of times.
@@ -173,13 +159,9 @@ async fn poisoned_state_file_is_repaired_at_startup() {
         "tokens": {"t": "not a session", "u": {"refresh": "r", "expires": "soon"}},
         "stations": {SERIAL: station, "GRD-BROKEN": "not a station"},
     });
-    let dir = Arc::new(tempfile::tempdir().unwrap());
-    let settings = settings(dir.path(), &[]);
-    std::fs::create_dir_all(&settings.data_dir).unwrap();
-    let state_path = settings.data_dir.join("state.json");
-    std::fs::write(&state_path, state.to_string()).unwrap();
 
-    let server = TestServer::with_settings(dir, settings).await;
+    let server = server_on(state, &[]).await;
+    let state_path = server.data_dir().join("state.json");
     let state = server.state();
     assert!(state["stations"].get("GRD-BROKEN").is_none());
     let station = &state["stations"][SERIAL];

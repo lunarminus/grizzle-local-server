@@ -9,7 +9,7 @@ use grizzle_local::controller::{CommandError, Controller};
 use jiff::{Timestamp, ToSpan};
 use serde_json::{json, Value};
 
-use support::{settings, wait_for, FakeCharger, FakeOptions, TestServer, EMAIL, PASSWORD};
+use support::{controller, wait_for, FakeCharger, FakeOptions, TestServer, EMAIL, PASSWORD};
 
 const SERIAL: &str = "GRD-L0000TEST1";
 
@@ -30,11 +30,6 @@ async fn api(server: &TestServer, token: &str, method: &str, path: &str, body: V
 
 fn close_to(actual: f64, expected: f64, relative: f64, absolute: f64) -> bool {
     (actual - expected).abs() <= (relative * expected.abs()).max(absolute)
-}
-
-/// A controller on its own, with nothing listening: for tests that call its handlers directly.
-fn controller(dir: &tempfile::TempDir, pairs: &[(&str, &str)]) -> Arc<Controller> {
-    Controller::open(Arc::new(settings(dir.path(), pairs))).unwrap()
 }
 
 fn handle(controller: &Arc<Controller>, action: &str, payload: Value) -> Value {
@@ -309,7 +304,7 @@ async fn state_survives_restart() {
 #[tokio::test]
 async fn session_relative_energy_register() {
     let dir = tempfile::tempdir().unwrap();
-    let controller = controller(&dir, &[]);
+    let controller = controller(dir.path(), &[]);
     let start = json!({"connectorId": 2, "idTag": "uc_default_auth", "meterStart": 819392, "timestamp": "2026-11-08T16:12:17Z"});
     assert_eq!(handle(&controller, "StartTransaction", start)["transactionId"], 1);
     controller.set_base_rate(SERIAL, &json!(0.10)).unwrap();
@@ -437,7 +432,7 @@ async fn session_history_with_live_and_finished_sessions() {
 #[tokio::test]
 async fn recalculate_reprices_past_and_running_sessions() {
     let dir = tempfile::tempdir().unwrap();
-    let controller = controller(&dir, &[("TZ", "America/Denver")]);
+    let controller = controller(dir.path(), &[("TZ", "America/Denver")]);
     let sample = |connector: i64, tid: i64, stamp: &str, wh: f64| {
         let value = json!({"value": wh.to_string(), "measurand": "Energy.Active.Import.Register", "unit": "Wh"});
         json!({"connectorId": connector, "transactionId": tid, "meterValue": [{"timestamp": stamp, "sampledValue": [value]}]})

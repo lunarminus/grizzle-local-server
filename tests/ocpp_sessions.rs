@@ -18,33 +18,17 @@ use grizzle_local::timeutil::{iso_seconds, parse_iso, seconds_between, utc};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{json, Value};
 
-use support::{capture_logs, logged, settings, wait_for, wait_until, Connect, RawCharger, TestServer};
+use support::{
+    capture_logs, charger, controller, logged, no_failures, server_on, settings, wait_for, wait_until, write_state,
+    Connect, RawCharger, TestServer,
+};
 
 /// The station of the tests that call a controller directly. A test that starts a server uses a
 /// serial of its own, because all of them share one log.
 const SERIAL: &str = "GRD-L0000SESS0";
 
-/// A charger connected as `serial`, presenting no credentials at all.
-async fn charger(server: &TestServer, serial: &str) -> RawCharger {
-    RawCharger::connect(server, serial, None).await.expect("the charger is admitted")
-}
-
 fn status(status: &str) -> Value {
     json!({"connectorId": 1, "status": status, "errorCode": "NoError"})
-}
-
-/// Put a state.json where a server or controller started on `dir` will find it.
-fn save_state(dir: &Path, state: &str) {
-    fs::create_dir_all(dir.join("data")).unwrap();
-    fs::write(dir.join("data/state.json"), state).unwrap();
-}
-
-/// A server that starts on this state.json: what an earlier run, or an older version, left behind.
-async fn server_on(state: Value, pairs: &[(&str, &str)]) -> TestServer {
-    let dir = Arc::new(tempfile::tempdir().unwrap());
-    save_state(dir.path(), &state.to_string());
-    let settings = settings(dir.path(), pairs);
-    TestServer::with_settings(dir, settings).await
 }
 
 /// Wait for the controller's loop (once a second) to come round, and for what it starts for each
@@ -60,11 +44,6 @@ fn limits_sent(cp: &RawCharger) -> Vec<f64> {
     let limit =
         |call: &Value| call["csChargingProfiles"]["chargingSchedule"]["chargingSchedulePeriod"][0]["limit"].as_f64();
     cp.calls("SetChargingProfile").iter().map(|call| limit(call).expect("a limit")).collect()
-}
-
-/// A controller on its own, with nothing listening: for tests that call its handlers directly.
-fn controller(dir: &Path) -> Arc<Controller> {
-    Controller::open(Arc::new(settings(dir, &[]))).unwrap()
 }
 
 /// What the controller answers when SERIAL's charger sends this.
@@ -133,7 +112,7 @@ async fn remote_start_works_after_a_host_reboot() {
 #[test]
 fn transaction_ids_never_reuse_recorded_sessions() {
     let dir = tempfile::tempdir().unwrap();
-    let controller = controller(dir.path());
+    let controller = controller(dir.path(), &[]);
     for _ in 0..3 {
         let tid = begin(&controller, start(1000));
         handle(&controller, "StopTransaction", json!({"transactionId": tid, "meterStop": 2000}));
@@ -142,7 +121,7 @@ fn transaction_ids_never_reuse_recorded_sessions() {
     drop(controller);
     fs::remove_file(dir.path().join("data/state.json")).unwrap(); // state lost (or reset as corrupt); history.sqlite is still there
 
-    let controller = self::controller(dir.path());
+    let controller = self::controller(dir.path(), &[]);
     assert_eq!(begin(&controller, start(2000)), 4);
     let sessions = sessions(&controller, SERIAL);
     let closed = sessions.iter().filter(|session| !session["stop_at"].is_null()).count();
@@ -227,7 +206,7 @@ fn session_relative_register_may_outgrow_meter_start() {
     // MeterValues count from 0; once they passed 5000 they were suddenly taken for lifetime readings
     // and the session's energy fell back to almost nothing (and its cost with it).
     let dir = tempfile::tempdir().unwrap();
-    let controller = controller(dir.path());
+    let controller = controller(dir.path(), &[]);
     handle(&controller, "Heartbeat", json!({})); // the station exists from its first message on
     controller.set_base_rate(SERIAL, &json!(0.10)).unwrap();
     begin(&controller, start(5000));
@@ -258,7 +237,7 @@ fn meter_stop_is_read_in_whichever_convention_fits() {
     ];
     for (meter_start, readings, meter_stop, expected) in cases {
         let dir = tempfile::tempdir().unwrap();
-        let controller = controller(dir.path());
+        let controller = controller(dir.path(), &[]);
         begin(&controller, start(meter_start));
         for wh in readings {
             handle(&controller, "MeterValues", register(wh, "Wh"));
@@ -371,7 +350,7 @@ fn recalculating_costs_uses_one_transaction_and_the_index() {
     // charger waiting: with a real history, a button press took seconds. (That the query uses its
     // index is checked next to it, by the_history_queries_use_their_indexes in src/store.rs.)
     let dir = tempfile::tempdir().unwrap();
-    let controller = controller(dir.path());
+    let controller = controller(dir.path(), &[]);
     handle(&controller, "Heartbeat", json!({}));
     controller.set_base_rate(SERIAL, &json!(0.20)).unwrap();
     {
@@ -417,7 +396,7 @@ fn a_lifetime_reading_rounded_just_below_meter_start_is_still_lifetime() {
     // Deciding the register convention once must not hinge on rounding: a charger that reports the
     // lifetime register in kWh with one decimal starts a hair below the exact meterStart.
     let dir = tempfile::tempdir().unwrap();
-    let controller = controller(dir.path());
+    let controller = controller(dir.path(), &[]);
     begin(&controller, start(819_392));
     handle(&controller, "MeterValues", register("819.3", "kWh")); // 92 Wh "below" the start
     let tx = transaction(&controller);
@@ -428,7 +407,7 @@ fn a_lifetime_reading_rounded_just_below_meter_start_is_still_lifetime() {
     // A register that really counts from zero is still recognised, next to a small lifetime total too.
     for (meter_start, first) in [(819_392, "0"), (5000, "0.01"), (300, "0")] {
         let dir = tempfile::tempdir().unwrap();
-        let controller = self::controller(dir.path());
+        let controller = self::controller(dir.path(), &[]);
         begin(&controller, start(meter_start));
         handle(&controller, "MeterValues", register(first, "kWh"));
         assert_eq!(transaction(&controller).session_relative_register, Some(true), "{meter_start}");
@@ -441,7 +420,7 @@ fn a_session_reported_by_an_unset_clock_keeps_its_length() {
     // stamped with the time we heard of them, milliseconds apart; the charger's clock, wrong date
     // and all, still measured how long the session was.
     let dir = tempfile::tempdir().unwrap();
-    let controller = controller(dir.path());
+    let controller = controller(dir.path(), &[]);
     let started = |meter_start: i64, timestamp: &str| {
         let mut payload = start(meter_start);
         payload["timestamp"] = json!(timestamp);
@@ -509,8 +488,8 @@ fn an_impossible_transaction_counter_does_not_stop_sessions() {
     ];
     for counter in counters {
         let dir = tempfile::tempdir().unwrap();
-        save_state(dir.path(), &format!("{{\"next_transaction_id\": {counter}}}"));
-        let controller = controller(dir.path());
+        write_state(dir.path(), &format!("{{\"next_transaction_id\": {counter}}}"));
+        let controller = controller(dir.path(), &[]);
         assert!(record(&mut controller.lock().store, i64::MAX, "2026-10-31T10:00:00.000Z")); // recorded under such an id
         for expected in [1, 2] {
             let payload = json!({"connectorId": expected, "idTag": "t", "meterStart": 0});
@@ -542,8 +521,8 @@ fn large_transaction_ids_that_can_be_stored_keep_counting() {
                 assert!(record(&mut store, *tid, "2026-10-31T10:00:00.000Z"));
             }
         }
-        save_state(dir.path(), &json!({"next_transaction_id": counter}).to_string());
-        let controller = controller(dir.path());
+        write_state(dir.path(), &json!({"next_transaction_id": counter}).to_string());
+        let controller = controller(dir.path(), &[]);
         let first = counter.unwrap_or(1).max(recorded.iter().max().map_or(0, |newest| newest + 1));
         for round in 0..rounds {
             assert_eq!(begin(&controller, start(0)), first + round, "{counter:?} {recorded:?}");
@@ -554,7 +533,7 @@ fn large_transaction_ids_that_can_be_stored_keep_counting() {
 #[test]
 fn transaction_ids_follow_the_history_at_every_allocation() {
     let dir = tempfile::tempdir().unwrap();
-    let controller = controller(dir.path());
+    let controller = controller(dir.path(), &[]);
     assert_eq!(begin(&controller, start(0)), 1);
     assert!(record(&mut controller.lock().store, 50, "2026-11-01T10:00:00.000Z")); // the history is ahead of the counter
     assert_eq!(begin(&controller, start(0)), 51);
@@ -597,8 +576,7 @@ async fn frames_nested_absurdly_deep_are_dropped() {
     let log = server.get(&format!("/local/stations/{SERIAL}/log"), Some(&token)).await;
     assert_eq!(log.status, 200);
     log.json();
-    let failures: Vec<String> = logged(SERIAL).into_iter().filter(|line| line.contains(" ERROR ")).collect();
-    assert!(failures.is_empty(), "{failures:?}");
+    no_failures(SERIAL);
 }
 
 #[tokio::test]
@@ -714,7 +692,7 @@ async fn long_fields_and_many_sampled_values_are_cut_to_size() {
 #[test]
 fn a_charger_with_an_unset_clock_repeating_itself_is_still_recognised() {
     let dir = tempfile::tempdir().unwrap();
-    let controller = controller(dir.path());
+    let controller = controller(dir.path(), &[]);
     let mut start = start(1000);
     start["timestamp"] = json!("1970-01-01T00:10:00Z");
     let first = begin(&controller, start.clone());

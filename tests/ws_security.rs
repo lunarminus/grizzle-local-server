@@ -10,7 +10,9 @@ use grizzle_local::api::{PUBLIC_PATHS, ROUTES};
 use grizzle_local::config::Settings;
 use grizzle_local::ocpp::Connection;
 
-use support::{capture_logs, logged, settings, wait_for, Connect, FakeCharger, FakeOptions, RawCharger, TestServer};
+use support::{
+    capture_logs, logged, settings, start_in, wait_for, Connect, FakeCharger, FakeOptions, RawCharger, TestServer,
+};
 
 const SERIAL: &str = "GRD-L0000TEST1";
 const OTHER: &str = "GRD-L0000TEST2";
@@ -52,9 +54,7 @@ fn non_ascii_key(serial: &str) -> Connect {
 
 /// Stop the server and start another over the same data, configured by `pairs`.
 async fn restart(server: TestServer, pairs: &[(&str, &str)]) -> TestServer {
-    let dir = server.stop().await;
-    let settings = settings(dir.path(), pairs);
-    TestServer::with_settings(dir, settings).await
+    start_in(&server.stop().await, pairs).await
 }
 
 /// A server that gives a connection this long to prove it is alive.
