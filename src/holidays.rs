@@ -27,6 +27,7 @@ use jiff::ToSpan;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::schedules::flag;
 use crate::value::{clip, get, parse_float, to_text, truthy, Object};
 
 static DATA: &[u8] = include_bytes!("holidays.bin");
@@ -213,17 +214,6 @@ impl Default for Settings {
     }
 }
 
-fn switch(raw: &Object, key: &str, default: bool) -> Result<bool, String> {
-    match get(raw, key) {
-        Value::Null => Ok(default),
-        Value::Bool(flag) => Ok(*flag),
-        Value::Number(number) if number.as_f64() == Some(0.0) => Ok(false),
-        Value::Number(number) if number.as_f64() == Some(1.0) => Ok(true),
-        // "false" is a non-empty string: taken for a truth value it would mean true
-        _ => Err(format!("{key} must be true or false")),
-    }
-}
-
 fn name_of(raw: &Object, key: &str) -> Result<String, String> {
     match get(raw, key) {
         Value::Null => Ok(String::new()),
@@ -250,8 +240,8 @@ impl Settings {
             other if !truthy(other) => &empty,
             _ => return Err("holiday settings must be an object".to_string()),
         };
-        let enabled = switch(raw, "enabled", false)?;
-        let observed = switch(raw, "observed", true)?;
+        let enabled = flag("enabled", get(raw, "enabled"), false)?;
+        let observed = flag("observed", get(raw, "observed"), true)?;
         let country = Some(name_of(raw, "country")?.to_uppercase()).filter(|c| !c.is_empty());
         let mut subdivision = Some(name_of(raw, "subdivision")?).filter(|s| !s.is_empty());
         match &country {

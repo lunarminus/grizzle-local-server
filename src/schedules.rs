@@ -106,12 +106,14 @@ fn passthrough(value: &Value) -> bool {
     }
 }
 
-fn flag(key: &str, value: &Value) -> Result<bool, String> {
+/// A switch: true or false, 1 or 0, and `default` for null.
+pub(crate) fn flag(key: &str, value: &Value, default: bool) -> Result<bool, String> {
     match value {
-        Value::Null => Ok(false),
+        Value::Null => Ok(default),
         Value::Bool(flag) => Ok(*flag),
         Value::Number(number) if number.as_f64() == Some(0.0) => Ok(false),
         Value::Number(number) if number.as_f64() == Some(1.0) => Ok(true),
+        // "false" is a non-empty string: taken for a truth value it would mean true
         _ => Err(format!("{key} must be true or false")),
     }
 }
@@ -139,7 +141,7 @@ pub fn normalize_zone(raw: &Value, max_connector: i64, max_current: i64) -> Resu
             }
             Value::from(name)
         } else if FLAG_KEYS.contains(&key) {
-            Value::Bool(flag(key, value)?)
+            Value::Bool(flag(key, value, false)?)
         } else if TIME_KEYS.contains(&key) {
             Value::from(whole(key, value, 0, if key.contains("Hours") { 24 } else { 59 })?)
         } else if key == "days" {
