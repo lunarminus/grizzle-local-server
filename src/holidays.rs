@@ -22,7 +22,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{Datelike, Duration, NaiveDate};
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::value::{clip, get, parse_float, to_text, truthy, Object};
 
@@ -229,19 +230,21 @@ pub fn year(code: &str, subdivision: Option<&str>, observed: bool, year: i32) ->
     Some(entries)
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ExtraDate {
     pub date: NaiveDate,
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub enabled: bool,
     pub country: Option<String>,
     pub subdivision: Option<String>,
     pub observed: bool,
     /// A flat price per kWh that replaces every rate zone on a holiday.
+    #[serde(rename = "priceKW")]
     pub price_kw: Option<f64>,
     /// Sorted, without duplicates.
     pub excluded_names: Vec<String>,
@@ -387,20 +390,6 @@ impl Settings {
         })
     }
 
-    pub fn to_json(&self) -> Value {
-        json!({
-            "enabled": self.enabled,
-            "country": self.country,
-            "subdivision": self.subdivision,
-            "observed": self.observed,
-            "priceKW": self.price_kw,
-            "excludedNames": self.excluded_names,
-            "extraDates": self.extra_dates.iter()
-                .map(|extra| json!({"date": extra.date.to_string(), "name": extra.name}))
-                .collect::<Vec<_>>(),
-        })
-    }
-
     fn calendar(&self, year_wanted: i32) -> Option<Arc<Vec<Entry>>> {
         year(self.country.as_deref()?, self.subdivision.as_deref(), self.observed, year_wanted)
     }
@@ -450,7 +439,7 @@ impl Settings {
 }
 
 /// A row of the list the settings form shows.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Upcoming {
     pub date: NaiveDate,
     pub name: String,
@@ -459,21 +448,10 @@ pub struct Upcoming {
     pub custom: bool,
 }
 
-impl Upcoming {
-    pub fn to_json(&self) -> Value {
-        json!({
-            "date": self.date.to_string(),
-            "name": self.name,
-            "key": self.key,
-            "included": self.included,
-            "custom": self.custom,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn day(year: i32, month: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(year, month, day).unwrap()
@@ -657,9 +635,9 @@ mod tests {
             "enabled": true, "country": "CA", "subdivision": "BC", "observed": false, "priceKW": 0.07,
             "excludedNames": ["Boxing Day"], "extraDates": [{"date": "2026-03-01", "name": "x"}],
         }));
-        assert_eq!(Settings::normalize(&original.to_json()).unwrap(), original);
+        assert_eq!(Settings::normalize(&json!(original)).unwrap(), original);
         assert_eq!(
-            original.to_json(),
+            json!(original),
             json!({"enabled": true, "country": "CA", "subdivision": "BC", "observed": false, "priceKW": 0.07,
                 "excludedNames": ["Boxing Day"], "extraDates": [{"date": "2026-03-01", "name": "x"}]})
         );

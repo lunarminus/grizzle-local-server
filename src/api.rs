@@ -360,7 +360,7 @@ pub fn build_station(station: &Station, online: bool, settings: &Settings) -> Va
         },
         "supportedOcppProfiles": {"profiles": ["Core", "SmartCharging", "RemoteTrigger"], "firmwareVersion": firmware},
         "pricesByZone": station.zones,
-        "holidaysSettings": holiday_settings.to_json(),
+        "holidaysSettings": holiday_settings,
         "holidays": upcoming,
         "holidayToday": holiday_today,
         "sharedWith": [],
@@ -1117,10 +1117,9 @@ impl App {
         let inner = self.controller.lock();
         let station = inner.stations.get(station_id).ok_or_else(unknown_station)?;
         let today = Utc::now().with_timezone(&station_tz(station, &self.settings)).date_naive();
-        let upcoming: Vec<Value> = settings.upcoming(today, 370).iter().map(holidays::Upcoming::to_json).collect();
         Ok(Reply::json(&json!({
-            "settings": settings.to_json(),
-            "upcoming": upcoming,
+            "settings": settings,
+            "upcoming": settings.upcoming(today, 370),
             "today": if settings.enabled { settings.holiday_name(today) } else { None },
         })))
     }

@@ -637,7 +637,7 @@ impl Station {
         optional("dataTransfers", (!self.data_transfers.is_empty()).then(|| Value::from(self.data_transfers.clone())));
         optional("diagnosticsStatus", self.diagnostics_status.clone().map(Value::from));
         optional("firmwareStatus", self.firmware_status.clone().map(Value::from));
-        optional("holidaysSettings", self.holidays.as_ref().map(holidays::Settings::to_json));
+        optional("holidaysSettings", self.holidays.as_ref().map(|settings| json!(settings)));
         object
     }
 
