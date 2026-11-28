@@ -10,25 +10,21 @@ use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::pin::Pin;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use grizzle_local::config::Settings;
-use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use serde_json::{json, Value};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio_openssl::SslStream;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::WebSocketStream;
 
 use support::{
-    capture_logs, http, logged, settings, wait_for, wait_until, Connect, FakeCharger, FakeOptions, RawCharger,
-    TestServer, EMAIL, PASSWORD,
+    capture_logs, handshake, http, logged, settings, tls, wait_for, wait_until, Connect, FakeCharger, FakeOptions,
+    RawCharger, TestServer, EMAIL, PASSWORD,
 };
 
 const BINARY: &str = env!("CARGO_BIN_EXE_grizzle-local");
@@ -93,15 +89,7 @@ async fn tls_from(local: &str, address: SocketAddr, verify: bool) -> Result<SslS
     let local: IpAddr = local.parse().unwrap();
     let socket = if local.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }.unwrap();
     socket.bind(SocketAddr::new(local, 0)).unwrap();
-    let tcp = socket.connect(address).await.unwrap();
-    let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
-    if !verify {
-        connector.set_verify(SslVerifyMode::NONE);
-    }
-    let ssl = connector.build().configure().unwrap().into_ssl("ocpp.unitedchargers.com").unwrap();
-    let mut stream = SslStream::new(ssl, tcp).unwrap();
-    Pin::new(&mut stream).connect().await.map_err(|err| err.to_string())?;
-    Ok(stream)
+    tls(socket.connect(address).await.unwrap(), verify).await
 }
 
 /// One HTTPS request from the address `local`: the status and the body.
@@ -119,17 +107,6 @@ async fn https(local: &str, address: SocketAddr, method: &str, path: &str, body:
     let response = String::from_utf8_lossy(&response);
     let (head, body) = response.split_once("\r\n\r\n").expect("an HTTP response");
     (head.split(' ').nth(1).unwrap().parse().unwrap(), body.to_string())
-}
-
-/// A charger's WebSocket on a connection that is already open. Nothing reads it unless the test does.
-async fn websocket<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: S,
-    address: SocketAddr,
-    path: &str,
-) -> WebSocketStream<S> {
-    let mut request = format!("ws://{address}{path}").into_client_request().unwrap();
-    request.headers_mut().insert("Sec-WebSocket-Protocol", "ocpp1.6".parse().unwrap());
-    tokio_tungstenite::client_async(request, stream).await.expect("the charger is admitted").0
 }
 
 /// The built server as a process of its own, on a free port, with its stderr collected.
@@ -266,7 +243,7 @@ async fn stop_saves_before_it_waits_for_sockets_to_close() {
         || std::fs::read_to_string(server.data_dir().join("state.json")).is_ok_and(|state| state.contains(SERIAL));
 
     let tcp = TcpStream::connect(server.address).await.unwrap();
-    let mut peer = websocket(tcp, server.address, &format!("/ocpp1.6/{SERIAL}")).await;
+    let mut peer = handshake(tcp, server.address, &Connect::serial(SERIAL)).await.unwrap().0;
     peer.send(Message::text(r#"[2,"1","Heartbeat",{}]"#)).await.unwrap();
     assert!(peer.next().await.unwrap().unwrap().to_text().unwrap().contains("currentTime"));
     // From here on nobody reads `peer`: the server's close frame is never answered.
@@ -359,13 +336,13 @@ async fn tls_frontend_reports_the_real_peer() {
     let (tls, controller) = (server.tls_address.unwrap(), server.controller());
     // The client connects from 127.0.0.3; the server itself is at 127.0.0.1.
     let stream = tls_from("127.0.0.3", tls, false).await.unwrap();
-    let mut charger = websocket(stream, tls, &format!("/ocpp1.6/{SERIAL}")).await;
+    let mut charger = handshake(stream, tls, &Connect::serial(SERIAL)).await.unwrap().0;
     wait_for("the charger to be online", || controller.is_online(SERIAL)).await;
     assert_eq!(controller.lock().stations[SERIAL].ocpp_handshake.as_ref().unwrap()["remote"], "127.0.0.3");
     charger.close(None).await.unwrap();
     // A charger that sends no id at all is named after its own address, not the server's.
     let stream = tls_from("127.0.0.3", tls, false).await.unwrap();
-    let mut charger = websocket(stream, tls, "/ocpp1.6").await;
+    let mut charger = handshake(stream, tls, &Connect::path("/ocpp1.6")).await.unwrap().0;
     wait_for("the placeholder station", || controller.lock().stations.contains_key("unknown-127.0.0.3")).await;
     assert!(!controller.lock().stations.contains_key("unknown-127.0.0.1"));
     charger.close(None).await.unwrap();

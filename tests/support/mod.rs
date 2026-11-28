@@ -19,15 +19,18 @@ use grizzle_local::api::App;
 use grizzle_local::config::Settings;
 use grizzle_local::controller::Controller;
 use grizzle_local::server::Server;
+use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio_openssl::SslStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::WebSocketStream;
 
 pub const EMAIL: &str = "ha@local";
 pub const PASSWORD: &str = "correct horse battery";
@@ -334,7 +337,7 @@ pub fn stored(server: &TestServer, serial: &str) -> Value {
 trait Socket: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Socket for T {}
 
-type WebSocket = tokio_tungstenite::WebSocketStream<Box<dyn Socket>>;
+type WebSocket = WebSocketStream<Box<dyn Socket>>;
 
 /// How a charger connects.
 #[derive(Debug, Clone, Default)]
@@ -380,9 +383,27 @@ fn basic(user: &str, password: &str) -> String {
     format!("Basic {}", openssl::base64::encode_block(format!("{user}:{password}").as_bytes()))
 }
 
-/// Open a charger's WebSocket. `Err` is the HTTP status the server refused the handshake with
-/// (0 if the connection failed some other way). `Ok` also gives the subprotocol the server chose.
-async fn open(address: SocketAddr, how: &Connect) -> Result<(WebSocket, Option<String>), u16> {
+/// TLS on a connection that is already open. Unless `verify`, any certificate is accepted. `Err`
+/// is why the handshake failed.
+pub async fn tls(tcp: TcpStream, verify: bool) -> Result<SslStream<TcpStream>, String> {
+    let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
+    if !verify {
+        connector.set_verify(SslVerifyMode::NONE);
+    }
+    let ssl = connector.build().configure().unwrap().into_ssl("ocpp.unitedchargers.com").unwrap();
+    let mut stream = SslStream::new(ssl, tcp).unwrap();
+    Pin::new(&mut stream).connect().await.map_err(|err| err.to_string())?;
+    Ok(stream)
+}
+
+/// A charger's WebSocket on a connection that is already open. `Err` is the HTTP status the server
+/// refused the handshake with (0 if it failed some other way). `Ok` also gives the subprotocol the
+/// server chose. Nothing reads the socket unless the caller does.
+pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    address: SocketAddr,
+    how: &Connect,
+) -> Result<(WebSocketStream<S>, Option<String>), u16> {
     let scheme = if how.tls { "wss" } else { "ws" };
     let mut request = format!("{scheme}://{address}{}", how.path).into_client_request().unwrap();
     let headers = request.headers_mut();
@@ -396,18 +417,7 @@ async fn open(address: SocketAddr, how: &Connect) -> Result<(WebSocket, Option<S
         let name: hyper::header::HeaderName = name.parse().unwrap();
         headers.insert(name, value.parse().unwrap());
     }
-    let tcp = TcpStream::connect(address).await.map_err(|_| 0u16)?;
-    let socket: Box<dyn Socket> = if how.tls {
-        let mut connector = openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls_client()).unwrap();
-        connector.set_verify(openssl::ssl::SslVerifyMode::NONE);
-        let ssl = connector.build().configure().unwrap().into_ssl("ocpp.unitedchargers.com").unwrap();
-        let mut stream = tokio_openssl::SslStream::new(ssl, tcp).unwrap();
-        Pin::new(&mut stream).connect().await.map_err(|_| 0u16)?;
-        Box::new(stream)
-    } else {
-        Box::new(tcp)
-    };
-    match tokio_tungstenite::client_async(request, socket).await {
+    match tokio_tungstenite::client_async(request, stream).await {
         Ok((socket, response)) => {
             let protocol = response.headers().get("sec-websocket-protocol").and_then(|value| value.to_str().ok());
             Ok((socket, protocol.map(str::to_string)))
@@ -415,6 +425,14 @@ async fn open(address: SocketAddr, how: &Connect) -> Result<(WebSocket, Option<S
         Err(WsError::Http(response)) => Err(response.status().as_u16()),
         Err(_) => Err(0),
     }
+}
+
+/// Open a charger's WebSocket: [`handshake`] on a connection of its own.
+async fn open(address: SocketAddr, how: &Connect) -> Result<(WebSocket, Option<String>), u16> {
+    let tcp = TcpStream::connect(address).await.map_err(|_| 0u16)?;
+    let socket: Box<dyn Socket> =
+        if how.tls { Box::new(tls(tcp, false).await.map_err(|_| 0u16)?) } else { Box::new(tcp) };
+    handshake(socket, address, how).await
 }
 
 struct RawShared {
