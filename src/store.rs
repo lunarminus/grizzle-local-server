@@ -9,7 +9,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection as Database};
 use serde_json::{Map, Number, Value};
@@ -543,7 +543,8 @@ impl Store {
     /// has more than `max_sessions` (a number no real charger reaches in decades).
     pub fn prune_samples(&mut self, keep_days: i64) -> DbResult<()> {
         // Sample times are ISO 8601 with a "T"; compare against the same spelling.
-        let cutoff = (Utc::now() - Duration::days(keep_days)).format("%Y-%m-%dT%H:%M:%S.000Z").to_string();
+        let cutoff = Timestamp::now() - SignedDuration::from_hours(24 * keep_days);
+        let cutoff = cutoff.strftime("%Y-%m-%dT%H:%M:%S.000Z").to_string();
         let max_sessions = self.max_sessions;
         let transaction = self.db.transaction()?;
         transaction.execute("DELETE FROM samples WHERE at < ?", params![cutoff])?;
@@ -893,7 +894,9 @@ mod tests {
     fn pruning_removes_what_is_older_than_the_limit_and_nothing_else() {
         let dir = tempfile::tempdir().unwrap();
         let (mut store, _) = open(dir.path());
-        let ago = |days: i64| (Utc::now() - Duration::days(days)).format("%Y-%m-%dT%H:%M:%S.000Z").to_string();
+        let ago = |days: i64| {
+            (Timestamp::now() - SignedDuration::from_hours(24 * days)).strftime("%Y-%m-%dT%H:%M:%S.000Z").to_string()
+        };
         store
             .add_samples(&[
                 sample("GRD-1", &ago(91), 1.0),

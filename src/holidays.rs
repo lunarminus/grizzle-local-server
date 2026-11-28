@@ -21,7 +21,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use chrono::{Datelike, Duration, NaiveDate};
+use jiff::civil::Date;
+use jiff::ToSpan;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -70,7 +71,7 @@ struct Table {
 /// holiday it belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
-    pub day: NaiveDate,
+    pub day: Date,
     pub name: Arc<str>,
     pub key: Arc<str>,
 }
@@ -125,6 +126,7 @@ fn decode(country: &Country, calendar: usize, year: i32) -> Option<Vec<Entry>> {
     // the set of calendars that have it.
     let line = lines.nth(usize::try_from(year - first_year()).ok()?)?;
     let rows: Vec<[usize; 4]> = serde_json::from_slice(line).ok()?;
+    let first = Date::new(i16::try_from(year).ok()?, 1, 1).ok()?;
     let mut entries = Vec::new();
     let mut day_of_year = 0;
     for [delta, name, key, set] in rows {
@@ -135,7 +137,7 @@ fn decode(country: &Country, calendar: usize, year: i32) -> Option<Vec<Entry>> {
             other => table.names.get(other - 1)?,
         };
         if table.sets.get(set)?.get(calendar / 8)? & (1 << (calendar % 8)) != 0 {
-            let day = NaiveDate::from_yo_opt(year, u32::try_from(day_of_year).ok()? + 1)?;
+            let day = first.with().day_of_year(i16::try_from(day_of_year + 1).ok()?).build().ok()?;
             entries.push(Entry { day, name: name.clone(), key: key.clone() });
         }
     }
@@ -183,7 +185,7 @@ pub fn year(code: &str, subdivision: Option<&str>, observed: bool, year: i32) ->
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ExtraDate {
-    pub date: NaiveDate,
+    pub date: Date,
     pub name: String,
 }
 
@@ -237,7 +239,7 @@ fn name_of(raw: &Object, key: &str) -> Result<String, String> {
 }
 
 /// `YYYY-MM-DD` (or `YYYYMMDD`) as a date.
-fn parse_date(text: &str) -> Option<NaiveDate> {
+fn parse_date(text: &str) -> Option<Date> {
     let digits = |part: &str, length: usize| -> Option<u32> {
         (part.len() == length && part.bytes().all(|b| b.is_ascii_digit())).then(|| part.parse().ok()).flatten()
     };
@@ -249,7 +251,7 @@ fn parse_date(text: &str) -> Option<NaiveDate> {
     // No year 0: there is none in the calendar the earlier (Python) versions read these dates
     // with, and they dropped a station's whole holiday settings over a date they could not read.
     let year = digits(year, 4).filter(|year| *year >= 1)?;
-    NaiveDate::from_ymd_opt(year as i32, digits(month, 2)?, digits(day, 2)?)
+    Date::new(year as i16, digits(month, 2)? as i8, digits(day, 2)? as i8).ok()
 }
 
 impl Settings {
@@ -316,7 +318,7 @@ impl Settings {
                 excluded_names.insert(name.trim().to_string());
             }
         }
-        let mut extra: BTreeMap<NaiveDate, String> = BTreeMap::new();
+        let mut extra: BTreeMap<Date, String> = BTreeMap::new();
         for item in extras {
             let (date, name) = match item {
                 Value::String(date) => (Some(date.clone()), None),
@@ -346,17 +348,17 @@ impl Settings {
     }
 
     /// The holiday on `day` under these settings, or `None`. Ignores `enabled`; callers check it.
-    pub fn holiday_name(&self, day: NaiveDate) -> Option<String> {
+    pub fn holiday_name(&self, day: Date) -> Option<String> {
         if let Ok(at) = self.extra_dates.binary_search_by(|extra| extra.date.cmp(&day)) {
             return Some(self.extra_dates[at].name.clone());
         }
-        let calendar = self.calendar(day.year())?;
+        let calendar = self.calendar(day.year().into())?;
         let at = calendar.binary_search_by(|entry| entry.day.cmp(&day)).ok()?;
         let entry = &calendar[at];
         (!self.is_excluded(&entry.key)).then(|| entry.name.to_string())
     }
 
-    pub fn is_holiday(&self, day: NaiveDate) -> bool {
+    pub fn is_holiday(&self, day: Date) -> bool {
         self.holiday_name(day).is_some()
     }
 
@@ -365,11 +367,11 @@ impl Settings {
     }
 
     /// Holidays from `start` on, including excluded ones (`included: false`) so the form can list them.
-    pub fn upcoming(&self, start: NaiveDate, days: i64) -> Vec<Upcoming> {
-        let end = start + Duration::days(days);
-        let mut rows: BTreeMap<NaiveDate, Upcoming> = BTreeMap::new();
+    pub fn upcoming(&self, start: Date, days: i64) -> Vec<Upcoming> {
+        let end = start.saturating_add(days.days());
+        let mut rows: BTreeMap<Date, Upcoming> = BTreeMap::new();
         for year in start.year()..=end.year() {
-            let Some(calendar) = self.calendar(year) else { break };
+            let Some(calendar) = self.calendar(year.into()) else { break };
             for entry in calendar.iter().filter(|entry| start <= entry.day && entry.day <= end) {
                 let row = Upcoming {
                     date: entry.day,
@@ -392,7 +394,7 @@ impl Settings {
 /// A row of the list the settings form shows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Upcoming {
-    pub date: NaiveDate,
+    pub date: Date,
     pub name: String,
     pub key: Option<String>,
     pub included: bool,
@@ -404,15 +406,15 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn day(year: i32, month: u32, day: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(year, month, day).unwrap()
+    fn day(year: i16, month: i8, day: i8) -> Date {
+        jiff::civil::date(year, month, day)
     }
 
     fn settings(raw: Value) -> Settings {
         Settings::normalize(&raw).unwrap()
     }
 
-    fn names(code: &str, sub: Option<&str>, observed: bool, y: i32) -> Vec<(NaiveDate, String)> {
+    fn names(code: &str, sub: Option<&str>, observed: bool, y: i32) -> Vec<(Date, String)> {
         year(code, sub, observed, y).unwrap().iter().map(|e| (e.day, e.name.to_string())).collect()
     }
 

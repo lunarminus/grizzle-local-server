@@ -483,13 +483,13 @@ async fn log_times_are_local_however_tz_spells_the_zone() {
         ("UTC", &[0.0]),
     ];
     for (tz, hours) in cases {
-        let before = chrono::Utc::now().naive_utc();
+        let before = grizzle_local::timeutil::utc(jiff::Timestamp::now());
         let mut server = Process::start(&[("TZ", tz)]).await;
         let (_, stderr) = server.terminate().await;
         let first = stderr.lines().next().unwrap_or_default();
-        let logged = chrono::NaiveDateTime::parse_from_str(first.get(..19).unwrap_or_default(), "%Y-%m-%d %H:%M:%S")
+        let logged = jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S", first.get(..19).unwrap_or_default())
             .unwrap_or_else(|err| panic!("TZ={tz}: {first:?} does not start with a time: {err}"));
-        let ahead = (logged - before).num_seconds() as f64 / 3600.0;
+        let ahead = before.duration_until(logged).as_secs_f64() / 3600.0;
         assert!(
             hours.iter().any(|hours| (ahead - hours).abs() < 0.02),
             "TZ={tz}: the log is {ahead:.2} h ahead of UTC"

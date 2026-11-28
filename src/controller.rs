@@ -20,8 +20,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use indexmap::IndexMap;
+use jiff::civil::{Date, DateTime};
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ZonedDateTime};
 use serde_json::{json, Value};
 use tokio::sync::OwnedMutexGuard;
 use tokio::task::{AbortHandle, JoinHandle};
@@ -39,9 +41,10 @@ use crate::state::{
     MAX_CURRENT, MAX_TRANSACTION_ID, MAX_ZONES, MODES,
 };
 use crate::store::{Sample, Store};
-use crate::timeutil::{iso, iso_seconds, now_iso, parse_iso, parse_iso_value, seconds_between, timestamp};
+use crate::timeutil::{
+    in_zone, iso, iso_seconds, now_iso, parse_iso, parse_iso_value, seconds_between, timestamp, utc,
+};
 use crate::value::{clip, get, objects, reading, round_to, small_int, text, to_float, truthy, Object};
-use crate::zone::Tz;
 
 const PLUGGED_IN: [&str; 5] = ["Preparing", "Charging", "SuspendedEV", "SuspendedEVSE", "Finishing"];
 const WANTS_START: [&str; 2] = ["Preparing", "SuspendedEVSE"];
@@ -147,10 +150,10 @@ pub struct Controller {
 }
 
 /// The station's timezone; UTC (with a warning, once per name) if its name is not a zone.
-pub fn station_tz(station: &Station, settings: &Settings) -> Tz {
+pub fn station_tz(station: &Station, settings: &Settings) -> TimeZone {
     static UNKNOWN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
     let name = if station.timezone.is_empty() { &settings.timezone } else { &station.timezone };
-    name.parse().unwrap_or_else(|_| {
+    crate::zone::named(name).unwrap_or_else(|_| {
         let mut unknown = UNKNOWN.lock().unwrap_or_else(|e| e.into_inner());
         // Once per name: this is asked on every tick, but silently charging on UTC's clock
         // instead of the owner's is exactly the kind of thing a log should mention.
@@ -161,28 +164,28 @@ pub fn station_tz(station: &Station, settings: &Settings) -> Tz {
                 printable(name, 64)
             );
         }
-        Tz::UTC
+        TimeZone::UTC
     })
 }
 
-fn local_now(station: &Station, settings: &Settings) -> DateTime<Tz> {
-    Utc::now().with_timezone(&station_tz(station, settings))
+fn local_now(station: &Station, settings: &Settings) -> ZonedDateTime {
+    Timestamp::now().to_zoned_datetime(station_tz(station, settings))
 }
 
 /// A `date -> bool` for this station's holidays, or `None` when holidays are switched off.
-fn holiday_fn(station: &Station) -> Option<impl Fn(NaiveDate) -> bool + '_> {
+fn holiday_fn(station: &Station) -> Option<impl Fn(Date) -> bool + '_> {
     let settings = station.holidays.as_ref().filter(|settings| settings.enabled)?;
     Some(move |day| settings.is_holiday(day))
 }
 
 /// The enabled charging window the connector is inside at `now`, if any.
-pub fn window_now(station: &Station, now: DateTime<Tz>, cid: i64) -> Option<&Zone> {
+pub fn window_now<'s>(station: &'s Station, now: &ZonedDateTime, cid: i64) -> Option<&'s Zone> {
     let holidays = holiday_fn(station);
     charging_allowed(&station.zones, now, cid, holidays.as_ref().map(|f| f as HolidayCheck<'_>))
 }
 
 /// The price per kWh at `now`: the holiday price, a rate zone's, or the base price.
-pub fn price_at(station: &Station, now: DateTime<Tz>) -> Option<f64> {
+pub fn price_at(station: &Station, now: &ZonedDateTime) -> Option<f64> {
     let holidays = holiday_fn(station);
     let holiday_price = station.holidays.as_ref().and_then(|settings| settings.price_kw);
     let check = holidays.as_ref().map(|f| f as HolidayCheck<'_>);
@@ -196,7 +199,7 @@ pub fn price_at(station: &Station, now: DateTime<Tz>) -> Option<f64> {
 pub fn effective_limit(station: &Station, settings: &Settings) -> Option<i64> {
     let now = local_now(station, settings);
     let in_force = (1..=connector_count(station))
-        .filter_map(|cid| window_now(station, now, cid))
+        .filter_map(|cid| window_now(station, &now, cid))
         .filter_map(|zone| reading(get(zone, "currentLimit"), false))
         .map(|limit| limit as i64)
         .min();
@@ -226,7 +229,7 @@ fn finish_transaction(
     meter_stop: Option<f64>,
     reason: Option<String>,
     stopped_at: &str,
-    clock_stop: Option<DateTime<Utc>>,
+    clock_stop: Option<DateTime>,
 ) -> Result<(), rusqlite::Error> {
     let tz = station_tz(station, settings);
     let Some(connector) = station.connectors.get_mut(&cid) else { return Ok(()) };
@@ -272,7 +275,7 @@ fn finish_transaction(
     if unpriced > 0.0 {
         let metered = tx.session_relative_register.is_some();
         let moment = if metered { stop.or(start) } else { start.or(stop) };
-        let price = moment.and_then(|moment| price_at(station, moment.with_timezone(&tz)));
+        let price = moment.and_then(|moment| price_at(station, &in_zone(moment, &tz)?));
         cost += unpriced / 1000.0 * price.unwrap_or(0.0);
     }
     store.finish_session(
@@ -338,7 +341,7 @@ fn apply_meter_values(
     values.at = Some(at.clone());
     let in_session = station.connectors.get(&cid).is_some_and(|c| c.transaction.is_some());
     let price = (in_session && values.energy_wh.is_some())
-        .then(|| price_at(station, local_now(station, settings)).unwrap_or(0.0));
+        .then(|| price_at(station, &local_now(station, settings)).unwrap_or(0.0));
     let connector = station.connectors.get_mut(&cid)?;
     connector.last_meter.update(&values);
     if let Some(power) = values.power_w {
@@ -448,7 +451,7 @@ fn learn_from_config(station: &mut Station) {
 /// priced at the end (or, with no samples at all, the start) of the session.
 fn reprice(
     station: &Station,
-    tz: Tz,
+    tz: &TimeZone,
     meter_start: Option<f64>,
     total_wh: f64,
     samples: &[(String, f64)],
@@ -456,7 +459,7 @@ fn reprice(
     end_at: Option<&str>,
 ) -> f64 {
     let price_of = |stamp: Option<&str>| -> f64 {
-        stamp.and_then(parse_iso).and_then(|moment| price_at(station, moment.with_timezone(&tz))).unwrap_or(0.0)
+        stamp.and_then(parse_iso).and_then(|moment| price_at(station, &in_zone(moment, tz)?)).unwrap_or(0.0)
     };
     let (mut cost, mut counted) = (0.0, 0.0);
     for (at, reading) in samples {
@@ -686,7 +689,7 @@ impl Inner {
         }
         let tid = self.allocate_transaction_id();
         let station = &mut self.stations[station_id];
-        let price = price_at(station, local_now(station, settings));
+        let price = price_at(station, &local_now(station, settings));
         let connector = station.ensure_connector(cid).map_err(internal)?;
         connector.transaction = Some(Transaction {
             id: tid,
@@ -1259,11 +1262,11 @@ impl Controller {
                 return;
             }
             let now = local_now(station, &self.settings);
-            let active = window_now(station, now, cid).is_some();
+            let active = window_now(station, &now, cid).is_some();
             let holidays = holiday_fn(station);
-            let next = next_change(&station.zones, now, cid, holidays.as_ref().map(|f| f as HolidayCheck<'_>));
+            let next = next_change(&station.zones, &now, cid, holidays.as_ref().map(|f| f as HolidayCheck<'_>));
             drop(holidays);
-            let next_time = next.map(|next| iso_seconds(next.with_timezone(&Utc)));
+            let next_time = next.map(|next| iso_seconds(next.timestamp()));
             let id_tag = station.id_tag.clone().filter(|tag| !tag.is_empty());
             let connector = station.connectors.get_mut(&cid).expect("just ensured");
             let changed = connector.is_active_by_schedule != Some(active) || connector.next_schedule_time != next_time;
@@ -1485,7 +1488,7 @@ impl Controller {
             let samples = inner.store.energy_samples(station_id, id)?;
             let cost = reprice(
                 station,
-                tz,
+                &tz,
                 get(&row, "meter_start").as_f64(),
                 energy,
                 &samples,
@@ -1535,7 +1538,7 @@ impl Controller {
         }
         let timezone = text_of("timezone");
         if let Some(zone) = timezone {
-            if zone.parse::<Tz>().is_err() {
+            if crate::zone::named(zone).is_err() {
                 return invalid(format!("unknown timezone '{}'", clip(zone, 64)));
             }
         }
@@ -1615,7 +1618,7 @@ impl Controller {
         self.refresh_all(station_id).await;
         let mut inner = self.lock();
         let Some(station) = inner.stations.get_mut(station_id) else { return };
-        let now = Utc::now();
+        let now = utc(Timestamp::now());
         for connector in station.connectors.values_mut() {
             let plugged_in = connector.status.as_deref().is_some_and(|status| PLUGGED_IN.contains(&status));
             if let Some(tx) = connector.transaction.as_mut().filter(|_| plugged_in) {

@@ -570,7 +570,7 @@ impl Drop for RawCharger {
 }
 
 fn now_iso() -> String {
-    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S.000Z").to_string()
+    grizzle_local::timeutil::iso_seconds(jiff::Timestamp::now())
 }
 
 /// What a [`FakeCharger`] is and has done. Tests read it, and may change it, through

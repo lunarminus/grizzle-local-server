@@ -865,7 +865,7 @@ fn an_unknown_timezone_is_reported_not_silently_utc() {
     assert!(warnings.iter().any(|warning| warning.contains("Mars/Olympus_Mons") && warning.contains("UTC")));
     let station = Station::new(SERIAL, &settings);
     for _ in 0..5 {
-        assert_eq!(station_tz(&station, &settings).name(), "UTC");
+        assert_eq!(station_tz(&station, &settings).iana_name(), Some("UTC"));
     }
     assert_eq!(logged("Mars/Olympus_Mons").len(), 1); // said once, not on every tick
 }

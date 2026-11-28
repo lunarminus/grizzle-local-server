@@ -28,8 +28,7 @@ indexmap = { version = "2", features = ["serde"] }
 ipnet = "2"
 percent-encoding = "2"
 rusqlite = { version = "0.43", features = ["bundled"] }
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
-jiff = { version = "1", default-features = false, features = ["std", "tz-fat", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-always"] }
+jiff = { version = "1", default-features = false, features = ["std", "serde", "tz-fat", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-always"] }
 openssl = "0.10"
 tokio-openssl = "0.6"
 miniz_oxide = "0.9"

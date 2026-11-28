@@ -1,21 +1,37 @@
 //! Timestamps: the one spelling we store, and a tolerant reader for what chargers send.
+//!
+//! A time that was read from text is kept as its date and time in UTC (a `civil::DateTime`),
+//! which can be any moment of the years 1 to 9999; a `jiff::Timestamp` stops a day short of that.
 
-use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, TimeZone, Utc};
+use jiff::civil::{Date, DateTime, Time};
+use jiff::tz::{Offset, TimeZone};
+use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use serde_json::Value;
 
+/// A moment as its date and time in UTC.
+pub fn utc(moment: Timestamp) -> DateTime {
+    Offset::UTC.to_datetime(moment)
+}
+
+/// A date and time in UTC as a zone's clock shows it. (No zone has a clock for the last day of
+/// the year 9999.)
+pub fn in_zone(moment: DateTime, tz: &TimeZone) -> Option<ZonedDateTime> {
+    Some(Offset::UTC.to_timestamp(moment).ok()?.to_zoned_datetime(tz.clone()))
+}
+
 /// The one spelling of a time we store: UTC, milliseconds, trailing Z (so text order is time order).
-pub fn iso(moment: DateTime<Utc>) -> String {
-    moment.to_rfc3339_opts(SecondsFormat::Millis, true)
+pub fn iso(moment: DateTime) -> String {
+    format!("{moment:.3}Z")
 }
 
 /// OCPP timestamps: ISO 8601, UTC, millisecond precision, trailing Z.
 pub fn now_iso() -> String {
-    iso(Utc::now())
+    iso(utc(Timestamp::now()))
 }
 
 /// A time to the second with `.000Z`, as the schedule times in the API are written.
-pub fn iso_seconds(moment: DateTime<Utc>) -> String {
-    moment.format("%Y-%m-%dT%H:%M:%S.000Z").to_string()
+pub fn iso_seconds(moment: Timestamp) -> String {
+    moment.strftime("%Y-%m-%dT%H:%M:%S.000Z").to_string()
 }
 
 struct Cursor<'a> {
@@ -71,7 +87,7 @@ impl Cursor<'_> {
     }
 }
 
-fn parse_date(cursor: &mut Cursor<'_>) -> Option<NaiveDate> {
+fn parse_date(cursor: &mut Cursor<'_>) -> Option<Date> {
     let year = cursor.digits(4)?;
     let dashed = cursor.eat(b'-');
     let month = cursor.digits(2)?;
@@ -79,11 +95,11 @@ fn parse_date(cursor: &mut Cursor<'_>) -> Option<NaiveDate> {
         return None;
     }
     let day = cursor.digits(2)?;
-    NaiveDate::from_ymd_opt(year as i32, month, day)
+    Date::new(year as i16, month as i8, day as i8).ok()
 }
 
-/// `HH`, `HH:MM`, `HH:MM:SS[.ffffff]` or the same without colons, then an optional offset.
-fn parse_time(cursor: &mut Cursor<'_>) -> Option<(NaiveTime, Option<FixedOffset>)> {
+/// `HH`, `HH:MM`, `HH:MM:SS[.ffffff]` or the same without colons, then an optional offset (east of UTC).
+fn parse_time(cursor: &mut Cursor<'_>) -> Option<(Time, SignedDuration)> {
     let hour = cursor.digits(2)?;
     let mut minute = 0;
     let mut second = 0;
@@ -103,12 +119,12 @@ fn parse_time(cursor: &mut Cursor<'_>) -> Option<(NaiveTime, Option<FixedOffset>
             nanos = cursor.fraction()?;
         }
     }
-    let time = NaiveTime::from_hms_nano_opt(hour, minute, second, nanos)?;
+    let time = Time::new(hour as i8, minute as i8, second as i8, nanos as i32).ok()?;
     if cursor.done() {
-        return Some((time, None));
+        return Some((time, SignedDuration::ZERO));
     }
     if cursor.eat(b'Z') || cursor.eat(b'z') {
-        return cursor.done().then_some((time, FixedOffset::east_opt(0)));
+        return cursor.done().then_some((time, SignedDuration::ZERO));
     }
     let sign = match cursor.peek()? {
         b'+' => 1,
@@ -133,33 +149,30 @@ fn parse_time(cursor: &mut Cursor<'_>) -> Option<(NaiveTime, Option<FixedOffset>
     if !cursor.done() || hours > 23 || minutes > 59 || seconds > 59 {
         return None;
     }
-    let offset = FixedOffset::east_opt(sign * (hours * 3600 + minutes * 60 + seconds) as i32)?;
-    Some((time, Some(offset)))
+    Some((time, SignedDuration::from_secs(sign * i64::from(hours * 3600 + minutes * 60 + seconds))))
 }
 
 /// A UTC time from an ISO 8601 string, or `None`. No offset means UTC.
 ///
 /// Accepts what chargers have been seen to send and what a person types into a URL: a date alone,
 /// a `T` or a space before the time, seconds and fractions optional, `Z` or a numeric offset.
-pub fn parse_iso(text: &str) -> Option<DateTime<Utc>> {
+pub fn parse_iso(text: &str) -> Option<DateTime> {
     if text.is_empty() || text.chars().count() > 40 || !text.is_ascii() {
         return None;
     }
     let mut cursor = Cursor { bytes: text.as_bytes(), at: 0 };
     let date = parse_date(&mut cursor)?;
     if cursor.done() {
-        return Some(Utc.from_utc_datetime(&date.and_time(NaiveTime::MIN)));
+        return Some(date.to_datetime(Time::midnight()));
     }
     cursor.at += 1; // the separator: "T", a space, anything
     let (time, offset) = parse_time(&mut cursor)?;
-    let naive = NaiveDateTime::new(date, time);
-    let offset = offset.unwrap_or_else(|| FixedOffset::east_opt(0).expect("zero is a valid offset"));
-    let utc = naive.checked_sub_offset(offset)?;
+    let utc = date.to_datetime(time).checked_sub(offset).ok()?;
     // Years the calendar arithmetic elsewhere can't use are not times anyone means.
-    (1..=9999).contains(&chrono::Datelike::year(&utc)).then(|| Utc.from_utc_datetime(&utc))
+    (1..=9999).contains(&utc.year()).then_some(utc)
 }
 
-pub fn parse_iso_value(value: &Value) -> Option<DateTime<Utc>> {
+pub fn parse_iso_value(value: &Value) -> Option<DateTime> {
     parse_iso(value.as_str()?)
 }
 
@@ -168,16 +181,16 @@ pub fn parse_iso_value(value: &Value) -> Option<DateTime<Utc>> {
 /// A clock that was never set (1970) or a date far in the future would otherwise order sessions
 /// wrongly and keep samples from ever being pruned.
 pub fn timestamp(value: &Value) -> String {
-    let now = Utc::now();
+    let now = utc(Timestamp::now());
     match parse_iso_value(value) {
-        Some(moment) if chrono::Datelike::year(&moment) >= 2000 && moment <= now + Duration::days(1) => iso(moment),
+        Some(moment) if moment.year() >= 2000 && moment <= now + SignedDuration::from_hours(24) => iso(moment),
         _ => iso(now),
     }
 }
 
 /// Whole seconds from `start` to `stop`, cut towards zero.
-pub fn seconds_between(start: DateTime<Utc>, stop: DateTime<Utc>) -> i64 {
-    (stop - start).num_seconds()
+pub fn seconds_between(start: DateTime, stop: DateTime) -> i64 {
+    start.duration_until(stop).as_secs()
 }
 
 #[cfg(test)]
@@ -230,10 +243,10 @@ mod tests {
     #[test]
     fn charger_timestamps_are_normalised_and_sanity_checked() {
         assert_eq!(timestamp(&json!("2026-11-08T05:30:45-07:00")), "2026-11-08T12:30:45.000Z");
-        let now = Utc::now();
+        let now = utc(Timestamp::now());
         for implausible in [json!("1970-01-01T00:00:05Z"), json!("2999-01-01T00:00:00Z"), json!(null), json!("x")] {
             let stamp = parse_iso(&timestamp(&implausible)).unwrap();
-            assert!((stamp - now).num_seconds().abs() < 5, "{implausible}");
+            assert!(seconds_between(now, stamp).abs() < 5, "{implausible}");
         }
     }
 }

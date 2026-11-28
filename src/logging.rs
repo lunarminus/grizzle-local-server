@@ -7,10 +7,9 @@
 use std::io::Write;
 use std::sync::Mutex;
 
-use chrono::Utc;
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use log::{Level, LevelFilter, Log, Metadata, Record};
-
-use crate::zone::Tz;
 
 pub const MAX_LOG_MESSAGE: usize = 4000;
 
@@ -68,7 +67,7 @@ pub fn format_line(time: &str, level: Level, target: &str, message: &str) -> Str
 }
 
 struct StderrLogger {
-    zone: Tz,
+    zone: TimeZone,
 }
 
 static CAPTURE: Mutex<Option<Vec<String>>> = Mutex::new(None);
@@ -85,7 +84,7 @@ impl Log for StderrLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let time = Utc::now().with_timezone(&self.zone).format("%Y-%m-%d %H:%M:%S,%3f").to_string();
+        let time = Timestamp::now().to_zoned_datetime(self.zone.clone()).strftime("%Y-%m-%d %H:%M:%S,%3f").to_string();
         let line = format_line(&time, record.level(), record.target(), &record.args().to_string());
         if let Some(lines) = CAPTURE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             lines.push(line.clone());
@@ -110,7 +109,8 @@ pub fn level_from_name(name: &str) -> LevelFilter {
 /// Times are written in the zone `TZ` names, else in the machine's own local time. Calling it
 /// again only changes the level.
 pub fn configure(level: &str) {
-    let zone = std::env::var("TZ").ok().and_then(|name| name.parse().ok()).unwrap_or_else(Tz::local);
+    let zone =
+        std::env::var("TZ").ok().and_then(|name| crate::zone::named(&name).ok()).unwrap_or_else(crate::zone::local);
     let _ = log::set_boxed_logger(Box::new(StderrLogger { zone }));
     log::set_max_level(level_from_name(level));
 }

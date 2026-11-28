@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::{Duration as Days, Utc};
 use indexmap::IndexMap;
 use ipnet::Ipv6Net;
+use jiff::{Timestamp, ToSpan};
 use serde_json::{json, Value};
 
 use crate::config::{is_charge_point_id, Settings};
@@ -22,7 +22,7 @@ use crate::logging::printable;
 use crate::net::{address, is_global, split_url};
 use crate::schedules::wall_instant;
 use crate::state::{connector_count, Connector, Station, MAX_CONNECTORS, MODES};
-use crate::timeutil::{iso, parse_iso, seconds_between};
+use crate::timeutil::{iso, iso_seconds, parse_iso, seconds_between, utc};
 use crate::value::{get, number, opt_number, round_to, to_text, truthy, whole_number, Object};
 
 /// How long a bearer token works, in seconds.
@@ -280,7 +280,7 @@ pub fn build_station(station: &Station, online: bool, settings: &Settings) -> Va
     let limit = Value::from(station.current_limit);
     let firmware = get(&station.boot, "firmwareVersion");
     let holiday_settings = station.holidays.clone().unwrap_or_default();
-    let today = Utc::now().with_timezone(&station_tz(station, settings)).date_naive();
+    let today = Timestamp::now().to_zoned_datetime(station_tz(station, settings)).date();
     let upcoming: Vec<Value> = if holiday_settings.enabled {
         let rows = holiday_settings.upcoming(today, 370);
         rows.iter()
@@ -1098,7 +1098,7 @@ impl App {
     fn holiday_payload(&self, station_id: &str, settings: &holidays::Settings) -> Handled {
         let inner = self.controller.lock();
         let station = inner.stations.get(station_id).ok_or_else(unknown_station)?;
-        let today = Utc::now().with_timezone(&station_tz(station, &self.settings)).date_naive();
+        let today = Timestamp::now().to_zoned_datetime(station_tz(station, &self.settings)).date();
         Ok(Reply::json(&json!({
             "settings": settings,
             "upcoming": settings.upcoming(today, 370),
@@ -1111,7 +1111,7 @@ impl App {
         let since = match request.query_param("since").filter(|since| !since.is_empty()) {
             Some(since) => iso(parse_iso(&since)
                 .ok_or_else(|| Reply::error(400, "since must be an ISO 8601 time such as 2026-11-08T00:00:00Z"))?),
-            None => Utc::now().format("%Y-%m-%dT00:00:00Z").to_string(),
+            None => Timestamp::now().strftime("%Y-%m-%dT00:00:00Z").to_string(),
         };
         let connector = match request.query_param("connector").filter(|connector| !connector.is_empty()) {
             Some(connector) => Some(whole(&Value::from(connector), "connector", 1, MAX_CONNECTORS, None)?),
@@ -1128,7 +1128,7 @@ impl App {
         let limit = row_limit(request, 100)? as usize;
         let inner = self.controller.lock();
         let station = inner.stations.get(station_id).ok_or_else(unknown_station)?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut rows = inner.store.sessions(station_id, 5000).map_err(CommandError::from)?;
         for row in &mut rows {
             let open = get(row, "stop_at").is_null();
@@ -1144,21 +1144,20 @@ impl App {
             if let Some(tx) = running {
                 let start = get(row, "start_at").as_str().and_then(parse_iso);
                 row.insert("energy_wh".to_string(), number(tx.energy));
-                row.insert("duration_s".to_string(), json!(start.map(|start| seconds_between(start, now).max(0))));
+                row.insert("duration_s".to_string(), json!(start.map(|start| seconds_between(start, utc(now)).max(0))));
                 row.insert("cost".to_string(), json!(round_to(tx.price_total, 4)));
                 row.insert("price_kwh".to_string(), json!(tx.price_kw));
             }
         }
         let tz = station_tz(station, &self.settings);
-        let local = now.with_timezone(&tz);
         // By the station's clock: since its midnight, and since this time of day 7 and 30 days
         // ago. (A midnight the clocks skipped is the moment they changed.)
-        let wall = local.naive_local();
-        let since = |wall: chrono::NaiveDateTime| Some(wall_instant(tz, wall, false));
+        let wall = tz.to_datetime(now);
+        let since = |wall: jiff::civil::DateTime| wall_instant(&tz, wall, false).map(utc);
         let periods = [
-            ("today", since(wall.date().and_time(chrono::NaiveTime::MIN))),
-            ("week", since(wall - Days::days(7))),
-            ("month", since(wall - Days::days(30))),
+            ("today", since(wall.start_of_day())),
+            ("week", since(wall - 7.days())),
+            ("month", since(wall - 30.days())),
             ("all", None),
         ];
         let mut summary = Object::new();
@@ -1224,7 +1223,7 @@ impl App {
         let mut data = json!({
             "status": "ok",
             "version": crate::VERSION,
-            "time": Utc::now().format("%Y-%m-%dT%H:%M:%S.000Z").to_string(),
+            "time": iso_seconds(Timestamp::now()),
             "stationCount": online.len(),
             "stationsOnline": online.values().filter(|up| up.as_bool() == Some(true)).count(),
         });
