@@ -399,7 +399,7 @@ GRIZZLE_DATA_DIR=./data GRIZZLE_PORT=9000 cargo run --release
 python tools/fake_charger.py ws://localhost:9000/ocpp1.6/GRD-FAKE0001 --plug-in 5
 ```
 
-Building needs a Rust toolchain (1.85 or later), a C compiler, `pkg-config` and OpenSSL's headers
+Building needs a Rust toolchain (1.89 or later), a C compiler, `pkg-config` and OpenSSL's headers
 (`libssl-dev`); SQLite is compiled in.
 
 ```

@@ -2,7 +2,7 @@
 name = "grizzle-local"
 version = "0.9.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Local replacement for the Grizzl-E Connect cloud: an OCPP 1.6-J central system and a REST API"
 license = "MIT"
 publish = false

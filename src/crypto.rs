@@ -15,7 +15,7 @@ pub fn hex(bytes: &[u8]) -> String {
 
 /// Bytes from a hex string; `None` unless it is an even number of hex digits.
 pub fn unhex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 || !text.is_ascii() {
+    if !text.len().is_multiple_of(2) || !text.is_ascii() {
         return None;
     }
     (0..text.len()).step_by(2).map(|at| u8::from_str_radix(&text[at..at + 2], 16).ok()).collect()
@@ -58,7 +58,7 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
     if clean.is_empty() {
         return Some(Vec::new());
     }
-    if clean.len() % 4 != 0 {
+    if !clean.len().is_multiple_of(4) {
         return None;
     }
     openssl::base64::decode_block(&clean).ok()
