@@ -104,7 +104,8 @@ fn invalid<T>(message: impl Into<String>) -> Result<T, CommandError> {
 }
 
 /// A signed-in session: its refresh token and when each of the two stops working (Unix seconds).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Token {
     pub refresh: String,
     pub expires: f64,
@@ -266,7 +267,7 @@ fn finish_transaction(
     // way recalculating does, at the price in force at the end of the session (at its start
     // when there were no readings at all).
     let unpriced = energy - tx.last_session_energy;
-    let mut last_session = tx.to_json();
+    let mut last_session = json!(tx);
     let tid = tx.id;
     if unpriced > 0.0 {
         let metered = tx.session_relative_register.is_some();
@@ -502,19 +503,9 @@ impl Inner {
 
     /// The state as it is written to state.json.
     pub fn to_json(&self) -> Value {
-        let stations: Object = self.stations.iter().map(|(id, station)| (id.clone(), station.to_json())).collect();
-        let tokens: Object = self
-            .tokens
-            .iter()
-            .map(|(token, info)| {
-                let info =
-                    json!({"refresh": info.refresh, "expires": info.expires, "refreshExpires": info.refresh_expires});
-                (token.clone(), info)
-            })
-            .collect();
         let mut state = json!({
-            "stations": stations,
-            "tokens": tokens,
+            "stations": self.stations,
+            "tokens": self.tokens,
             "next_transaction_id": self.next_transaction_id,
         });
         if !self.credentials.is_null() {
@@ -590,17 +581,17 @@ impl Inner {
         station.boot = boot_fields(payload, Some(now_iso()));
         let model = get(&station.boot, "chargePointModel").as_str().unwrap_or_default().to_string();
         let hint = MODEL_HINTS.iter().find(|hint| model.to_uppercase().starts_with(hint.prefix));
-        station.model_code = model.clone();
+        station.model.code = model.clone();
         match hint {
             Some(hint) => {
-                station.model_name = hint.name.to_string();
+                station.model.name = hint.name.to_string();
                 if !station.model_locked {
                     station.connector_count = connector_count(station).max(hint.connectors);
                     station.max_current = hint.max_current;
                     station.min_current = hint.min_current;
                 }
             }
-            None => station.model_name = if model.is_empty() { "Grizzl-E".to_string() } else { model.clone() },
+            None => station.model.name = if model.is_empty() { "Grizzl-E".to_string() } else { model.clone() },
         }
         station.ensure_connectors();
         for connector in station.connectors.values_mut() {
