@@ -240,18 +240,11 @@ fn name_of(raw: &Object, key: &str) -> Result<String, String> {
 
 /// `YYYY-MM-DD` (or `YYYYMMDD`) as a date.
 fn parse_date(text: &str) -> Option<Date> {
-    let digits = |part: &str, length: usize| -> Option<u32> {
-        (part.len() == length && part.bytes().all(|b| b.is_ascii_digit())).then(|| part.parse().ok()).flatten()
-    };
-    let (year, month, day) = match text.len() {
-        10 if text.is_ascii() && &text[4..5] == "-" && &text[7..8] == "-" => (&text[..4], &text[5..7], &text[8..]),
-        8 if text.is_ascii() => (&text[..4], &text[4..6], &text[6..]),
-        _ => return None,
-    };
+    // Nothing else that is a date to the parser: no time after it, no sign or six digits for the year.
+    let plain = matches!(text.len(), 8 | 10) && text.bytes().all(|b| b.is_ascii_digit() || b == b'-');
     // No year 0: there is none in the calendar the earlier (Python) versions read these dates
     // with, and they dropped a station's whole holiday settings over a date they could not read.
-    let year = digits(year, 4).filter(|year| *year >= 1)?;
-    Date::new(year as i16, digits(month, 2)? as i8, digits(day, 2)? as i8).ok()
+    text.parse::<Date>().ok().filter(|date| plain && date.year() >= 1)
 }
 
 impl Settings {
@@ -549,10 +542,13 @@ mod tests {
             assert_eq!(Settings::normalize(&bad).unwrap_err(), message, "{bad}");
         }
         let year_zero = [json!({"extraDates": ["0000-01-01"]}), json!({"extraDates": [{"date": "00000229"}]})];
+        // A date and nothing more, in one of the two spellings: not everything a date can be read from.
+        let more = ["2026-07-03T12:00", "2026-07-03 12:00", "+002026-07-03", "2026-07-03[UTC]", "2026-184"];
         for bad in
             [json!({"extraDates": ["tomorrow"]}), json!({"extraDates": [5]}), json!({"extraDates": ["2026-02-30"]})]
                 .into_iter()
                 .chain(year_zero)
+                .chain(more.map(|date| json!({"extraDates": [date]})))
         {
             let message = Settings::normalize(&bad).unwrap_err();
             assert!(message.starts_with("invalid date") && message.ends_with("use YYYY-MM-DD"), "{message}");
