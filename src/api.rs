@@ -169,25 +169,7 @@ impl Request {
 
 /// `%41` -> `A`. Whatever doesn't decode stays as it is; bytes that aren't UTF-8 become U+FFFD.
 pub fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        let decoded = (bytes[at] == b'%')
-            .then(|| text.get(at + 1..at + 3).and_then(|hex| u8::from_str_radix(hex, 16).ok()))
-            .flatten();
-        match decoded {
-            Some(byte) => {
-                out.push(byte);
-                at += 3;
-            }
-            None => {
-                out.push(bytes[at]);
-                at += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    percent_encoding::percent_decode_str(text).decode_utf8_lossy().into_owned()
 }
 
 /// The address of whoever sent this request.
@@ -1320,6 +1302,7 @@ mod tests {
         assert_eq!(request.query_param("missing"), None);
         assert_eq!(percent_decode("GRD%2D1%zz%"), "GRD-1%zz%");
         assert_eq!(percent_decode("%ff"), "\u{fffd}");
+        assert_eq!(percent_decode("%+41%-41%4"), "%+41%-41%4", "a sign is not a hex digit");
     }
 
     #[test]
