@@ -30,7 +30,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::WebSocketStream;
 
 use crate::crypto::random_hex;
-use crate::logging::{printable, printable_value};
+use crate::logging::printable;
 use crate::timeutil::now_iso;
 use crate::value::{char_len, clip, to_text, Object};
 
@@ -678,11 +678,6 @@ impl fmt::Debug for Connection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Connection").field("id", &self.id).field("closed", &self.is_closed()).finish()
     }
-}
-
-/// A value from a charger as one bounded log line.
-pub fn loggable(value: &Value, limit: usize) -> String {
-    printable_value(value, limit)
 }
 
 #[cfg(test)]
