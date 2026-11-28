@@ -147,14 +147,6 @@ pub fn opt_number(value: Option<f64>) -> Value {
     value.map_or(Value::Null, number)
 }
 
-pub fn opt_text(value: &Option<String>) -> Value {
-    value.as_ref().map_or(Value::Null, |text| Value::String(text.clone()))
-}
-
-pub fn opt_int(value: Option<i64>) -> Value {
-    value.map_or(Value::Null, Value::from)
-}
-
 /// Round to `digits` decimals, the way the decimal expansion of the number rounds.
 pub fn round_to(value: f64, digits: usize) -> f64 {
     if !value.is_finite() {

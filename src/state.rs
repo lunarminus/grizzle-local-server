@@ -19,7 +19,7 @@ use crate::config::Settings;
 use crate::holidays;
 use crate::logging::{printable, printable_value};
 use crate::schedules::{normalize_zone, zone_id, Zone, MAX_NAME_LENGTH};
-use crate::value::{clip, get, objects, opt_number, opt_text, reading, small_int, text, to_float, truthy, Object};
+use crate::value::{clip, get, objects, opt_number, reading, small_int, text, to_float, truthy, Object};
 
 /// A Duo has 2 connectors; nothing in the family has more than a few.
 pub const MAX_CONNECTORS: i64 = 8;
@@ -369,7 +369,7 @@ pub fn boot_fields(payload: &Object, timestamp: Option<String>) -> Object {
         }
     }
     if !boot.is_empty() || timestamp.is_some() {
-        boot.insert("timestamp".to_string(), opt_text(&timestamp));
+        boot.insert("timestamp".to_string(), Value::from(timestamp));
     }
     boot
 }

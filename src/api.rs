@@ -23,7 +23,7 @@ use crate::net::{address, is_global, split_url};
 use crate::schedules::wall_instant;
 use crate::state::{connector_count, Connector, Station, MAX_CONNECTORS, MODES};
 use crate::timeutil::{iso, parse_iso, seconds_between};
-use crate::value::{get, number, opt_int, opt_number, round_to, to_text, truthy, whole_number, Object};
+use crate::value::{get, number, opt_number, round_to, to_text, truthy, whole_number, Object};
 
 /// How long a bearer token works, in seconds.
 pub const TOKEN_TTL: f64 = 7.0 * 24.0 * 3600.0;
@@ -295,7 +295,7 @@ pub fn build_station(station: &Station, online: bool, settings: &Settings) -> Va
         Some(first) if live.iter().all(|connector| connector.mode == first.mode) => first.mode.as_str(),
         _ => "Active",
     };
-    let limit = opt_int(station.current_limit);
+    let limit = Value::from(station.current_limit);
     let firmware = get(&station.boot, "firmwareVersion");
     let holiday_settings = station.holidays.clone().unwrap_or_default();
     let today = Utc::now().with_timezone(&station_tz(station, settings)).date_naive();
