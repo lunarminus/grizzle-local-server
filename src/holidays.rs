@@ -36,17 +36,18 @@ pub const MAX_EXTRA_DATES: usize = 500;
 const CACHE_SIZE: usize = 64;
 
 /// In the data, a subdivision is a list: its code, then its name.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Subdivision {
     pub code: String,
     pub name: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Country {
     pub code: String,
     pub subdivisions: Vec<Subdivision>,
     /// How many bytes this country's compressed table takes within the data.
+    #[serde(skip_serializing)]
     length: usize,
     #[serde(skip)]
     blob: &'static [u8],

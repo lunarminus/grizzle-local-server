@@ -974,17 +974,7 @@ impl App {
             Route::Countries => {
                 // The same 30 kB for every request: put together once.
                 static COUNTRIES: OnceLock<Reply> = OnceLock::new();
-                let reply = COUNTRIES.get_or_init(|| {
-                    let countries: Vec<Value> = holidays::countries()
-                        .iter()
-                        .map(|country| {
-                            let subdivisions: Vec<Value> =
-                                country.subdivisions.iter().map(|s| json!({"code": s.code, "name": s.name})).collect();
-                            json!({"code": country.code, "subdivisions": subdivisions})
-                        })
-                        .collect();
-                    Reply::json(&json!({"countries": countries}))
-                });
+                let reply = COUNTRIES.get_or_init(|| Reply::json(&json!({"countries": holidays::countries()})));
                 Ok(reply.clone())
             }
             Route::HolidaysGet(station) => {
