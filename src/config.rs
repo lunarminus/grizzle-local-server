@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::net::{split_url, IpNet};
+use ipnet::IpNet;
+
+use crate::net::{parse_network, split_url};
 use crate::value::clip;
 use crate::zone::Tz;
 
@@ -224,7 +226,7 @@ impl Settings {
             words(&text("GRIZZLE_ALLOWED_HOSTS", "")).iter().map(|e| host_name(e)).filter(|n| !n.is_empty()).collect();
         let trusted_proxies = words(&text("GRIZZLE_TRUSTED_PROXIES", ""))
             .iter()
-            .map(|proxy| IpNet::parse(proxy))
+            .map(|proxy| parse_network(proxy))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|err| format!("GRIZZLE_TRUSTED_PROXIES: {err} (use addresses or networks such as 10.0.0.0/8)"))?;
         let allowed_chargers = words(&text("GRIZZLE_ALLOWED_CHARGERS", ""));

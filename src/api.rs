@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{Duration as Days, Utc};
 use indexmap::IndexMap;
+use ipnet::Ipv6Net;
 use serde_json::{json, Value};
 
 use crate::config::{is_charge_point_id, Settings};
@@ -197,11 +198,11 @@ pub fn percent_decode(text: &str) -> String {
 pub fn client_ip(request: &Request, settings: &Settings) -> String {
     let Some(peer) = request.peer else { return "?".to_string() };
     let mut remote = peer.to_canonical();
-    if settings.trusted_proxies.iter().any(|network| network.contains(remote)) {
+    if settings.trusted_proxies.iter().any(|network| network.contains(&remote)) {
         for hop in request.header("x-forwarded-for").unwrap_or_default().rsplit(',') {
             let Some(hop) = address(hop) else { break }; // not an address: stop believing the header
             remote = hop;
-            if !settings.trusted_proxies.iter().any(|network| network.contains(hop)) {
+            if !settings.trusted_proxies.iter().any(|network| network.contains(&hop)) {
                 break;
             }
         }
@@ -425,10 +426,7 @@ impl LoginThrottle {
     pub fn key(client: &str) -> String {
         match client.split('%').next().unwrap_or_default().parse::<IpAddr>().map(|ip| ip.to_canonical()) {
             Ok(IpAddr::V4(four)) => four.to_string(), // ::ffff:192.0.2.1 is the IPv4 client 192.0.2.1
-            Ok(IpAddr::V6(six)) => {
-                let network = u128::from(six) & !u128::from(u64::MAX);
-                format!("{}/64", std::net::Ipv6Addr::from(network))
-            }
+            Ok(IpAddr::V6(six)) => Ipv6Net::new_assert(six, 64).trunc().to_string(),
             Err(_) => client.to_string(),
         }
     }
