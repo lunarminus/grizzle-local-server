@@ -381,11 +381,8 @@ pub struct Upcoming {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::civil::date as day;
     use serde_json::json;
-
-    fn day(year: i16, month: i8, day: i8) -> Date {
-        jiff::civil::date(year, month, day)
-    }
 
     fn settings(raw: Value) -> Settings {
         Settings::normalize(&raw).unwrap()
