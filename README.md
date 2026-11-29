@@ -434,7 +434,7 @@ and the image builds with `--locked`. The Python tools have their own lock files
 `requirements-dev.txt` for their tests and the linter; install both with
 `pip install --require-hashes -r requirements.txt -r requirements-dev.txt` and run `pytest`.
 
-**The holiday table.** `src/holidays.bin` (about 400 KB) holds every holiday of every country and
+**The holiday table.** `src/holidays.bin` (about 350 KB) holds every holiday of every country and
 region the Python `holidays` package knows, with and without observed days, for 2000 to 2100.
 `python tools/gen_holidays.py` rewrites it from the version of the package pinned in
 `requirements.txt`; `--check` (which CI runs) fails if the file is not what that version gives, so

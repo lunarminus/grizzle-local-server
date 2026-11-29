@@ -3,7 +3,7 @@
 //! It asks wherever the server was told to listen (GRIZZLE_HOST / GRIZZLE_PORT), not a fixed
 //! 127.0.0.1:9000, so changing either doesn't leave a healthy container marked unhealthy for ever.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
@@ -49,10 +49,15 @@ pub fn check(settings: &Settings) -> Result<(), String> {
     stream.set_write_timeout(Some(TIMEOUT)).map_err(failed)?;
     let request = format!("GET /health HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).map_err(failed)?;
-    // The status line is all that matters, and 64 bytes are more than it takes.
-    let mut head = Vec::new();
-    BufReader::new(stream.take(64)).read_until(b'\n', &mut head).map_err(failed)?;
-    let status_line = String::from_utf8_lossy(&head);
+    let mut head = [0u8; 64];
+    let mut read = 0;
+    while read < head.len() && !head[..read].contains(&b'\n') {
+        match stream.read(&mut head[read..]).map_err(failed)? {
+            0 => break,
+            count => read += count,
+        }
+    }
+    let status_line = String::from_utf8_lossy(&head[..read]);
     let status_line = status_line.lines().next().unwrap_or_default();
     match status_line.split(' ').nth(1) {
         Some("200") => Ok(()),

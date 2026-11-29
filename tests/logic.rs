@@ -11,21 +11,20 @@ mod support;
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Duration as Span, NaiveDate, TimeZone, Utc};
 use grizzle_local::config::Settings;
 use grizzle_local::controller::{effective_limit, Controller};
 use grizzle_local::holidays;
 use grizzle_local::ocpp::Connection;
 use grizzle_local::schedules::{charging_allowed, next_change, price_now, zone_active, HolidayCheck, Zone};
 use grizzle_local::state::Station;
-use jiff::civil::{date as day, Date};
-use jiff::tz::TimeZone;
-use jiff::{SignedDuration, Timestamp, ZonedDateTime};
+use grizzle_local::zone::Tz;
 use serde_json::{json, Value};
 
 use support::{FakeCharger, FakeOptions, TestServer};
 
-fn denver_zone() -> TimeZone {
-    grizzle_local::zone::named("America/Denver").unwrap()
+fn denver_zone() -> Tz {
+    "America/Denver".parse().unwrap()
 }
 
 /// What the fake charger presents over HTTP Basic.
@@ -54,20 +53,24 @@ fn window(start: &str, end: &str) -> Zone {
     }))
 }
 
-fn utc(year: i16, month: i8, day: i8, hour: i8, minute: i8) -> Timestamp {
-    at(TimeZone::UTC, year, month, day, hour, minute).timestamp()
+fn utc(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(year, month, day, hour, minute, 0).unwrap()
 }
 
-fn to_utc(moment: ZonedDateTime) -> Timestamp {
-    moment.timestamp()
+fn to_utc(moment: DateTime<Tz>) -> DateTime<Utc> {
+    moment.with_timezone(&Utc)
 }
 
-fn at(tz: TimeZone, year: i16, month: i8, day: i8, hour: i8, minute: i8) -> ZonedDateTime {
-    tz.into_ambiguous_zoned_datetime(self::day(year, month, day).at(hour, minute, 0, 0)).earlier().unwrap()
+fn at(tz: Tz, year: i32, month: u32, day: u32, hour: u32, minute: u32) -> DateTime<Tz> {
+    tz.with_ymd_and_hms(year, month, day, hour, minute, 0).earliest().unwrap()
 }
 
-fn denver(year: i16, month: i8, day: i8, hour: i8, minute: i8) -> ZonedDateTime {
+fn denver(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> DateTime<Tz> {
     at(denver_zone(), year, month, day, hour, minute)
+}
+
+fn day(year: i32, month: u32, day: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(year, month, day).unwrap()
 }
 
 fn calendar(raw: Value) -> holidays::Settings {
@@ -125,8 +128,8 @@ async fn charger_with_key(server: &TestServer, serial: &str) -> FakeCharger {
 /// Wall-clock arithmetic put it at "02:30" in the old offset: half an hour late.
 #[test]
 fn next_change_in_the_hour_that_does_not_exist() {
-    let now = utc(2027, 3, 14, 8, 0).to_zoned_datetime(denver_zone()); // 01:00 MST
-    let opens = |start: &str| next_change(&[window(start, "06:00")], &now, 1, None).map(to_utc);
+    let now = utc(2027, 3, 14, 8, 0).with_timezone(&denver_zone()); // 01:00 MST
+    let opens = |start: &str| next_change(&[window(start, "06:00")], now, 1, None).map(to_utc);
     assert_eq!(opens("02:30"), Some(utc(2027, 3, 14, 9, 0))); // 03:00 MDT, the instant of the jump
     assert_eq!(opens("02:00"), Some(utc(2027, 3, 14, 9, 0)));
     assert_eq!(opens("03:30"), Some(utc(2027, 3, 14, 9, 30)));
@@ -139,15 +142,14 @@ fn a_window_does_not_pause_when_the_clocks_go_back() {
     let zone = window("01:30", "05:00");
     let start = utc(2027, 11, 7, 6, 0); // 00:00 MDT; seven hours on it is 06:00 MST
     let states: Vec<bool> = (0..7 * 60)
-        .map(|minute| (start + SignedDuration::from_mins(minute)).to_zoned_datetime(denver_zone()))
-        .map(|moment| zone_active(&zone, &moment, None))
+        .map(|minute| zone_active(&zone, (start + Span::minutes(minute)).with_timezone(&denver_zone()), None))
         .collect();
     let flips: Vec<(usize, bool)> =
         (1..states.len()).filter(|i| states[*i] != states[i - 1]).map(|i| (i, states[i])).collect();
     assert_eq!(flips, [(90, true), (360, false)]); // on at the first 01:30 (07:30Z), off at 05:00 MST (12:00Z)
 
-    let second_pass = &utc(2027, 11, 7, 8, 10).to_zoned_datetime(denver_zone());
-    assert_eq!(second_pass.strftime("%H:%M %:z").to_string(), "01:10 -07:00"); // 01:10 for the second time
+    let second_pass = utc(2027, 11, 7, 8, 10).with_timezone(&denver_zone());
+    assert_eq!(second_pass.format("%H:%M %:z").to_string(), "01:10 -07:00"); // 01:10 for the second time
     assert!(zone_active(&zone, second_pass, None));
     assert_eq!(next_change(&[zone], second_pass, 1, None).map(to_utc), Some(utc(2027, 11, 7, 12, 0)));
     // A window that ended during the first pass stays ended.
@@ -172,17 +174,17 @@ fn next_change_agrees_with_a_minute_by_minute_scan() {
     const ASKED: usize = 36 * 60; // a day and a half around the change
     const AHEAD: usize = 3 * 24 * 60; // how far the scan looks
     for night in [utc(2027, 3, 14, 0, 0), utc(2027, 11, 7, 0, 0)] {
-        let start = night - SignedDuration::from_hours(6);
-        let moment = |minute: usize| start + SignedDuration::from_mins(minute as i64);
-        let local = |minute: usize| moment(minute).to_zoned_datetime(denver_zone());
+        let start = night - Span::hours(6);
+        let moment = |minute: usize| start + Span::minutes(minute as i64);
         for zones in &cases {
             let names: Vec<&str> = zones.iter().filter_map(|zone| zone["name"].as_str()).collect();
-            let states: Vec<bool> =
-                (0..ASKED + AHEAD).map(|minute| charging_allowed(zones, &local(minute), 1, None).is_some()).collect();
+            let states: Vec<bool> = (0..ASKED + AHEAD)
+                .map(|minute| charging_allowed(zones, moment(minute).with_timezone(&denver_zone()), 1, None).is_some())
+                .collect();
             for asked in (0..ASKED).step_by(17) {
                 // at awkward minutes
                 let expected = (asked + 1..=asked + AHEAD).find(|minute| states[*minute] != states[asked]).map(moment);
-                let found = next_change(zones, &local(asked), 1, None).map(to_utc);
+                let found = next_change(zones, moment(asked).with_timezone(&denver_zone()), 1, None).map(to_utc);
                 assert_eq!(found, expected, "{} at {}", names.join("+"), moment(asked));
             }
         }
@@ -200,10 +202,10 @@ fn all_day_and_second_range() {
         "startHours2": 20, "startMinutes2": 0, "endHours2": 6, "endMinutes2": 0,
         "priceKW": 0.0923, "days": [1, 2, 3, 4, 5, 6], "allDay": false,
     }));
-    assert!(zone_active(&winter, &denver(2026, 11, 9, 10, 0), None));
-    assert!(zone_active(&winter, &denver(2026, 11, 9, 22, 0), None));
-    assert!(zone_active(&winter, &denver(2026, 11, 10, 3, 0), None));
-    assert!(!zone_active(&winter, &denver(2026, 11, 9, 18, 0), None));
+    assert!(zone_active(&winter, denver(2026, 11, 9, 10, 0), None));
+    assert!(zone_active(&winter, denver(2026, 11, 9, 22, 0), None));
+    assert!(zone_active(&winter, denver(2026, 11, 10, 3, 0), None));
+    assert!(!zone_active(&winter, denver(2026, 11, 9, 18, 0), None));
 }
 
 /// Reported on a real setup: weekdays 09-17, weekdays 20-06 and Sunday all day.
@@ -219,9 +221,8 @@ fn overnight_range_is_judged_per_calendar_day() {
         with(window("20:00", "06:00"), weekdays),
         with(window("00:00", "00:00"), json!({"days": [0], "allDay": true, "isSchedule": false, "priceKW": 0.0923})),
     ];
-    let inside =
-        |now: ZonedDateTime| charging_allowed(&zones, &now, 1, None).map(|zone| zone["name"].as_str().unwrap());
-    let next = |now: ZonedDateTime| next_change(&zones, &now, 1, None);
+    let inside = |now: DateTime<Tz>| charging_allowed(&zones, now, 1, None).map(|zone| zone["name"].as_str().unwrap());
+    let next = |now: DateTime<Tz>| next_change(&zones, now, 1, None);
     // 2026-11-08 is a Sunday
     assert_eq!(next(denver(2026, 11, 8, 19, 53)), Some(denver(2026, 11, 9, 6, 0)));
     assert_eq!(inside(denver(2026, 11, 9, 3, 0)), Some("20:00-06:00")); // Monday 03:00
@@ -273,8 +274,8 @@ fn next_change_looks_far_enough_ahead_for_holiday_rules() {
     let is_holiday: HolidayCheck<'_> = &|day| nl.is_holiday(day);
     let all_day = with(window("00:00", "00:00"), json!({"allDay": true}));
     let only = [with(all_day.clone(), json!({"holidays": "only"}))];
-    let amsterdam = grizzle_local::zone::named("Europe/Amsterdam").unwrap();
-    let found = next_change(&only, &at(amsterdam.clone(), 2026, 5, 26, 12, 0), 1, Some(is_holiday));
+    let amsterdam: Tz = "Europe/Amsterdam".parse().unwrap();
+    let found = next_change(&only, at(amsterdam, 2026, 5, 26, 12, 0), 1, Some(is_holiday));
     assert_eq!(found, Some(at(amsterdam, 2026, 12, 25, 0, 0)));
 
     // A Friday-only window that skips holidays, asked on a Good Friday (a public holiday in Great
@@ -283,8 +284,8 @@ fn next_change_looks_far_enough_ahead_for_holiday_rules() {
     assert!(gb.is_holiday(day(2026, 4, 3)));
     let is_holiday: HolidayCheck<'_> = &|day| gb.is_holiday(day);
     let fridays = [with(all_day, json!({"days": [5], "holidays": "skip"}))];
-    let london = grizzle_local::zone::named("Europe/London").unwrap();
-    let found = next_change(&fridays, &at(london.clone(), 2026, 4, 3, 12, 0), 1, Some(is_holiday));
+    let london: Tz = "Europe/London".parse().unwrap();
+    let found = next_change(&fridays, at(london, 2026, 4, 3, 12, 0), 1, Some(is_holiday));
     assert_eq!(found, Some(at(london, 2026, 4, 10, 0, 0)));
 }
 
@@ -298,7 +299,7 @@ fn excluding_a_holiday_also_drops_its_observed_day_and_extra_dates_add() {
     }));
     assert_eq!(settings.holiday_name(day(2026, 12, 24)).as_deref(), Some("Eve"));
     let rows = settings.upcoming(day(2026, 6, 1), 250);
-    let row = |date: Date| rows.iter().find(|row| row.date == date).expect("the day is listed");
+    let row = |date: NaiveDate| rows.iter().find(|row| row.date == date).expect("the day is listed");
     assert!(row(day(2026, 12, 24)).custom && row(day(2026, 12, 25)).included);
     assert!(!row(day(2026, 12, 25)).custom && !row(day(2026, 7, 3)).included);
 }
@@ -322,9 +323,9 @@ fn overnight_window_skips_the_holiday_as_a_calendar_day() {
     let us = idaho();
     let is_holiday: HolidayCheck<'_> = &|day| us.is_holiday(day);
     let only = with(window("22:00", "06:00"), json!({"holidays": "only"}));
-    assert!(zone_active(&only, &denver(2026, 12, 25, 2, 0), Some(is_holiday)));
-    assert!(zone_active(&only, &denver(2026, 12, 25, 23, 0), Some(is_holiday)));
-    assert!(!zone_active(&only, &denver(2026, 12, 26, 2, 0), Some(is_holiday)));
+    assert!(zone_active(&only, denver(2026, 12, 25, 2, 0), Some(is_holiday)));
+    assert!(zone_active(&only, denver(2026, 12, 25, 23, 0), Some(is_holiday)));
+    assert!(!zone_active(&only, denver(2026, 12, 26, 2, 0), Some(is_holiday)));
 }
 
 #[test]
@@ -336,12 +337,12 @@ fn next_change_and_window_lookup_with_holidays() {
     let zones = [weekday, only];
     // Thursday 18:00: tomorrow is Christmas, so the next window opens Monday 09:00
     let thursday = denver(2026, 12, 24, 18, 0);
-    assert_eq!(next_change(&zones[..1], &thursday, 1, Some(is_holiday)), Some(denver(2026, 12, 28, 9, 0)));
-    assert_eq!(next_change(&zones[..1], &thursday, 1, None), Some(denver(2026, 12, 25, 9, 0)));
-    let found = charging_allowed(&zones, &denver(2026, 12, 25, 12, 0), 1, Some(is_holiday));
+    assert_eq!(next_change(&zones[..1], thursday, 1, Some(is_holiday)), Some(denver(2026, 12, 28, 9, 0)));
+    assert_eq!(next_change(&zones[..1], thursday, 1, None), Some(denver(2026, 12, 25, 9, 0)));
+    let found = charging_allowed(&zones, denver(2026, 12, 25, 12, 0), 1, Some(is_holiday));
     assert!(found.is_some_and(|zone| std::ptr::eq(zone, &zones[1])));
     // holidays-only windows are found even when the next holiday is weeks away (Thanksgiving, 26 Nov)
-    let found = next_change(&zones[1..], &denver(2026, 11, 12, 12, 0), 1, Some(is_holiday));
+    let found = next_change(&zones[1..], denver(2026, 11, 12, 12, 0), 1, Some(is_holiday));
     assert_eq!(found, Some(denver(2026, 11, 26, 0, 0)));
 }
 
@@ -354,14 +355,14 @@ fn holiday_price_and_rate_zone_modes() {
         json!({"priceKW": 0.30, "days": [1, 2, 3, 4, 5], "holidays": "skip", "isSchedule": false, "scheduleEnabled": false}),
     );
     let (eve, christmas) = (denver(2026, 12, 24, 12, 0), denver(2026, 12, 25, 12, 0));
-    let price = |zone: &Zone, now: &ZonedDateTime, flat: Option<f64>| {
+    let price = |zone: &Zone, now: DateTime<Tz>, flat: Option<f64>| {
         price_now(std::slice::from_ref(zone), now, Some(0.10), Some(is_holiday), flat)
     };
-    assert_eq!(price(&peak, &eve, None), Some(0.30));
-    assert_eq!(price(&peak, &christmas, None), Some(0.10)); // peak skipped on the holiday
+    assert_eq!(price(&peak, eve, None), Some(0.30));
+    assert_eq!(price(&peak, christmas, None), Some(0.10)); // peak skipped on the holiday
     let same = with(peak.clone(), json!({"holidays": "same"}));
-    assert_eq!(price(&same, &christmas, Some(0.07)), Some(0.07)); // flat price wins
-    assert_eq!(price(&peak, &eve, Some(0.07)), Some(0.30));
+    assert_eq!(price(&same, christmas, Some(0.07)), Some(0.07)); // flat price wins
+    assert_eq!(price(&peak, eve, Some(0.07)), Some(0.30));
 }
 
 #[tokio::test]

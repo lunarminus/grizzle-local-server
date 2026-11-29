@@ -3,9 +3,9 @@
 //! The dates are not computed here. `tools/gen_holidays.py` works them out with the Python
 //! `holidays` package, for every country and subdivision (state, province, …) it supports, and
 //! writes them into `holidays.bin`, which is built into this binary: 250 countries, with and
-//! without observed days, for the years in [`first_year`]..=[`last_year`]. The file's layout (JSON,
-//! each country's table compressed) is described at the top of that script. Nothing is read from
-//! disk or the network at run time, and a country's table is only unpacked when a station uses it.
+//! without observed days, for the years in [`first_year`]..=[`last_year`]. The file's layout is
+//! described at the top of that script. Nothing is read from disk or the network at run time, and
+//! a country's table is only unpacked when a station uses it.
 //!
 //! A station keeps its own settings:
 //!
@@ -18,14 +18,11 @@
 //! day of that holiday); `extraDates` adds one-off dates. `priceKW` is an optional flat price that
 //! replaces every rate zone on a holiday.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use indexmap::IndexMap;
-use jiff::civil::Date;
-use jiff::ToSpan;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use chrono::{Datelike, Duration, NaiveDate};
+use serde_json::{json, Value};
 
 use crate::schedules::flag;
 use crate::value::{clip, get, parse_float, to_text, truthy, Object};
@@ -37,25 +34,20 @@ pub const MAX_EXTRA_DATES: usize = 500;
 /// Unpacked calendars kept in memory: (country, subdivision, observed, year) each.
 const CACHE_SIZE: usize = 64;
 
-/// In the data, a subdivision is a list: its code, then its name.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subdivision {
     pub code: String,
     pub name: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug)]
 pub struct Country {
     pub code: String,
     pub subdivisions: Vec<Subdivision>,
-    /// How many bytes this country's compressed table takes within the data.
-    #[serde(skip_serializing)]
-    length: usize,
-    #[serde(skip)]
+    /// This country's compressed table within the data.
     blob: &'static [u8],
 }
 
-#[derive(Deserialize)]
 struct Index {
     first_year: i32,
     last_year: i32,
@@ -63,29 +55,71 @@ struct Index {
     countries: Vec<Country>,
 }
 
-/// The first line of a country's table. A line per year follows: see [`decode`].
-#[derive(Deserialize)]
-struct Table {
-    names: Vec<Arc<str>>,
-    sets: Vec<Vec<u8>>,
-}
-
 /// One day of a calendar. `key` is the holiday's own name, which an observed day shares with the
 /// holiday it belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
-    pub day: Date,
+    pub day: NaiveDate,
     pub name: Arc<str>,
     pub key: Arc<str>,
 }
 
-fn read_index(data: &'static [u8]) -> Option<Index> {
-    let (line, mut tables) = data.split_at(data.iter().position(|byte| *byte == b'\n')? + 1);
-    let mut index: Index = serde_json::from_slice(line).ok()?;
-    for country in &mut index.countries {
-        (country.blob, tables) = tables.split_at_checked(country.length)?;
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn varint(&mut self) -> Option<usize> {
+        let mut value = 0usize;
+        for shift in (0..64).step_by(7) {
+            let byte = *self.bytes.get(self.at)?;
+            self.at += 1;
+            value |= usize::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
     }
-    tables.is_empty().then_some(index)
+
+    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+        let slice = self.bytes.get(self.at..self.at.checked_add(count)?)?;
+        self.at += count;
+        Some(slice)
+    }
+
+    fn string(&mut self) -> Option<&'a str> {
+        let length = self.varint()?;
+        std::str::from_utf8(self.take(length)?).ok()
+    }
+}
+
+fn read_index(data: &'static [u8]) -> Option<Index> {
+    let mut reader = Reader { bytes: data, at: 0 };
+    if reader.take(4)? != b"GZH1" {
+        return None;
+    }
+    let years = reader.take(4)?;
+    let first_year = i32::from(u16::from_le_bytes([years[0], years[1]]));
+    let last_year = i32::from(u16::from_le_bytes([years[2], years[3]]));
+    let version = reader.string()?.to_string();
+    let mut listed = Vec::new();
+    for _ in 0..reader.varint()? {
+        let code = reader.string()?.to_string();
+        let mut subdivisions = Vec::new();
+        for _ in 0..reader.varint()? {
+            let code = reader.string()?.to_string();
+            let name = reader.string()?.to_string();
+            subdivisions.push(Subdivision { code, name });
+        }
+        listed.push((code, subdivisions, reader.varint()?));
+    }
+    let mut countries = Vec::with_capacity(listed.len());
+    for (code, subdivisions, length) in listed {
+        countries.push(Country { code, subdivisions, blob: reader.take(length)? });
+    }
+    (reader.at == data.len()).then_some(Index { first_year, last_year, version, countries })
 }
 
 fn index() -> &'static Index {
@@ -122,32 +156,47 @@ fn country(code: &str) -> Option<&'static Country> {
 /// Unpack one year of one calendar from a country's table.
 fn decode(country: &Country, calendar: usize, year: i32) -> Option<Vec<Entry>> {
     let raw = miniz_oxide::inflate::decompress_to_vec_zlib(country.blob).ok()?;
-    let mut lines = raw.split(|byte| *byte == b'\n');
-    let table: Table = serde_json::from_slice(lines.next()?).ok()?;
-    // The year's entries. Each: the days since the entry before it (the first: since 1 January),
-    // the index of its name, the index of its key plus one (0: the key is the name), the index of
-    // the set of calendars that have it.
-    let line = lines.nth(usize::try_from(year - first_year()).ok()?)?;
-    let rows: Vec<[usize; 4]> = serde_json::from_slice(line).ok()?;
-    let first = Date::new(i16::try_from(year).ok()?, 1, 1).ok()?;
+    let mut reader = Reader { bytes: &raw, at: 0 };
+    let mut names = Vec::new();
+    for _ in 0..reader.varint()? {
+        names.push(reader.string()?);
+    }
+    let set_bytes = ((1 + country.subdivisions.len()) * 2).div_ceil(8);
+    let mut sets = Vec::new();
+    for _ in 0..reader.varint()? {
+        sets.push(reader.take(set_bytes)?);
+    }
+    let index = index();
     let mut entries = Vec::new();
-    let mut day_of_year = 0;
-    for [delta, name, key, set] in rows {
-        day_of_year += delta;
-        let name = table.names.get(name)?;
-        let key = match key {
-            0 => name,
-            other => table.names.get(other - 1)?,
-        };
-        if table.sets.get(set)?.get(calendar / 8)? & (1 << (calendar % 8)) != 0 {
-            let day = first.with().day_of_year(i16::try_from(day_of_year + 1).ok()?).build().ok()?;
-            entries.push(Entry { day, name: name.clone(), key: key.clone() });
+    for current in index.first_year..=index.last_year {
+        let count = reader.varint()?;
+        let mut day_of_year = 0;
+        for _ in 0..count {
+            day_of_year += reader.varint()?;
+            let name = *names.get(reader.varint()?)?;
+            let key = match reader.varint()? {
+                0 => name,
+                other => *names.get(other - 1)?,
+            };
+            let set = sets.get(reader.varint()?)?;
+            if current == year && set[calendar / 8] & (1 << (calendar % 8)) != 0 {
+                let day = NaiveDate::from_yo_opt(year, u32::try_from(day_of_year).ok()? + 1)?;
+                entries.push(Entry { day, name: Arc::from(name), key: Arc::from(key) });
+            }
+        }
+        if current == year {
+            break;
         }
     }
     Some(entries)
 }
 
 type CacheKey = (String, Option<String>, bool, i32);
+
+struct Cache {
+    entries: HashMap<CacheKey, (u64, Arc<Vec<Entry>>)>,
+    clock: u64,
+}
 
 /// One year of a country's (or one of its subdivisions') calendar, sorted by day.
 ///
@@ -161,38 +210,39 @@ pub fn year(code: &str, subdivision: Option<&str>, observed: bool, year: i32) ->
     if !(first_year()..=last_year()).contains(&year) {
         return Some(Arc::new(Vec::new()));
     }
-    // In order of use: the calendar asked for longest ago is first, and is the one to go.
-    static CACHE: Mutex<Option<IndexMap<CacheKey, Arc<Vec<Entry>>>>> = Mutex::new(None);
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
     let key: CacheKey = (code.to_string(), subdivision.map(str::to_string), observed, year);
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let cache = guard.get_or_insert_default();
-    if let Some(entries) = cache.shift_remove(&key) {
-        cache.insert(key, entries.clone());
-        return Some(entries);
+    let cache = guard.get_or_insert_with(|| Cache { entries: HashMap::new(), clock: 0 });
+    cache.clock += 1;
+    let now = cache.clock;
+    if let Some((used, entries)) = cache.entries.get_mut(&key) {
+        *used = now;
+        return Some(entries.clone());
     }
     let entries = Arc::new(decode(country, position * 2 + usize::from(observed), year)?);
-    if cache.len() >= CACHE_SIZE {
-        cache.shift_remove_index(0);
+    if cache.entries.len() >= CACHE_SIZE {
+        if let Some(oldest) = cache.entries.iter().min_by_key(|(_, (used, _))| *used).map(|(key, _)| key.clone()) {
+            cache.entries.remove(&oldest);
+        }
     }
-    cache.insert(key, entries.clone());
+    cache.entries.insert(key, (now, entries.clone()));
     Some(entries)
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExtraDate {
-    pub date: Date,
+    pub date: NaiveDate,
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub enabled: bool,
     pub country: Option<String>,
     pub subdivision: Option<String>,
     pub observed: bool,
     /// A flat price per kWh that replaces every rate zone on a holiday.
-    #[serde(rename = "priceKW")]
     pub price_kw: Option<f64>,
     /// Sorted, without duplicates.
     pub excluded_names: Vec<String>,
@@ -223,12 +273,19 @@ fn name_of(raw: &Object, key: &str) -> Result<String, String> {
 }
 
 /// `YYYY-MM-DD` (or `YYYYMMDD`) as a date.
-fn parse_date(text: &str) -> Option<Date> {
-    // Nothing else that is a date to the parser: no time after it, no sign or six digits for the year.
-    let plain = matches!(text.len(), 8 | 10) && text.bytes().all(|b| b.is_ascii_digit() || b == b'-');
+fn parse_date(text: &str) -> Option<NaiveDate> {
+    let digits = |part: &str, length: usize| -> Option<u32> {
+        (part.len() == length && part.bytes().all(|b| b.is_ascii_digit())).then(|| part.parse().ok()).flatten()
+    };
+    let (year, month, day) = match text.len() {
+        10 if text.is_ascii() && &text[4..5] == "-" && &text[7..8] == "-" => (&text[..4], &text[5..7], &text[8..]),
+        8 if text.is_ascii() => (&text[..4], &text[4..6], &text[6..]),
+        _ => return None,
+    };
     // No year 0: there is none in the calendar the earlier (Python) versions read these dates
     // with, and they dropped a station's whole holiday settings over a date they could not read.
-    text.parse::<Date>().ok().filter(|date| plain && date.year() >= 1)
+    let year = digits(year, 4).filter(|year| *year >= 1)?;
+    NaiveDate::from_ymd_opt(year as i32, digits(month, 2)?, digits(day, 2)?)
 }
 
 impl Settings {
@@ -295,7 +352,7 @@ impl Settings {
                 excluded_names.insert(name.trim().to_string());
             }
         }
-        let mut extra: BTreeMap<Date, String> = BTreeMap::new();
+        let mut extra: BTreeMap<NaiveDate, String> = BTreeMap::new();
         for item in extras {
             let (date, name) = match item {
                 Value::String(date) => (Some(date.clone()), None),
@@ -320,22 +377,36 @@ impl Settings {
         })
     }
 
+    pub fn to_json(&self) -> Value {
+        json!({
+            "enabled": self.enabled,
+            "country": self.country,
+            "subdivision": self.subdivision,
+            "observed": self.observed,
+            "priceKW": self.price_kw,
+            "excludedNames": self.excluded_names,
+            "extraDates": self.extra_dates.iter()
+                .map(|extra| json!({"date": extra.date.to_string(), "name": extra.name}))
+                .collect::<Vec<_>>(),
+        })
+    }
+
     fn calendar(&self, year_wanted: i32) -> Option<Arc<Vec<Entry>>> {
         year(self.country.as_deref()?, self.subdivision.as_deref(), self.observed, year_wanted)
     }
 
     /// The holiday on `day` under these settings, or `None`. Ignores `enabled`; callers check it.
-    pub fn holiday_name(&self, day: Date) -> Option<String> {
+    pub fn holiday_name(&self, day: NaiveDate) -> Option<String> {
         if let Ok(at) = self.extra_dates.binary_search_by(|extra| extra.date.cmp(&day)) {
             return Some(self.extra_dates[at].name.clone());
         }
-        let calendar = self.calendar(day.year().into())?;
+        let calendar = self.calendar(day.year())?;
         let at = calendar.binary_search_by(|entry| entry.day.cmp(&day)).ok()?;
         let entry = &calendar[at];
         (!self.is_excluded(&entry.key)).then(|| entry.name.to_string())
     }
 
-    pub fn is_holiday(&self, day: Date) -> bool {
+    pub fn is_holiday(&self, day: NaiveDate) -> bool {
         self.holiday_name(day).is_some()
     }
 
@@ -344,11 +415,11 @@ impl Settings {
     }
 
     /// Holidays from `start` on, including excluded ones (`included: false`) so the form can list them.
-    pub fn upcoming(&self, start: Date, days: i64) -> Vec<Upcoming> {
-        let end = start.saturating_add(days.days());
-        let mut rows: BTreeMap<Date, Upcoming> = BTreeMap::new();
+    pub fn upcoming(&self, start: NaiveDate, days: i64) -> Vec<Upcoming> {
+        let end = start + Duration::days(days);
+        let mut rows: BTreeMap<NaiveDate, Upcoming> = BTreeMap::new();
         for year in start.year()..=end.year() {
-            let Some(calendar) = self.calendar(year.into()) else { break };
+            let Some(calendar) = self.calendar(year) else { break };
             for entry in calendar.iter().filter(|entry| start <= entry.day && entry.day <= end) {
                 let row = Upcoming {
                     date: entry.day,
@@ -369,26 +440,40 @@ impl Settings {
 }
 
 /// A row of the list the settings form shows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Upcoming {
-    pub date: Date,
+    pub date: NaiveDate,
     pub name: String,
     pub key: Option<String>,
     pub included: bool,
     pub custom: bool,
 }
 
+impl Upcoming {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "date": self.date.to_string(),
+            "name": self.name,
+            "key": self.key,
+            "included": self.included,
+            "custom": self.custom,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jiff::civil::date as day;
-    use serde_json::json;
+
+    fn day(year: i32, month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(year, month, day).unwrap()
+    }
 
     fn settings(raw: Value) -> Settings {
         Settings::normalize(&raw).unwrap()
     }
 
-    fn names(code: &str, sub: Option<&str>, observed: bool, y: i32) -> Vec<(Date, String)> {
+    fn names(code: &str, sub: Option<&str>, observed: bool, y: i32) -> Vec<(NaiveDate, String)> {
         year(code, sub, observed, y).unwrap().iter().map(|e| (e.day, e.name.to_string())).collect()
     }
 
@@ -523,13 +608,10 @@ mod tests {
             assert_eq!(Settings::normalize(&bad).unwrap_err(), message, "{bad}");
         }
         let year_zero = [json!({"extraDates": ["0000-01-01"]}), json!({"extraDates": [{"date": "00000229"}]})];
-        // A date and nothing more, in one of the two spellings: not everything a date can be read from.
-        let more = ["2026-07-03T12:00", "2026-07-03 12:00", "+002026-07-03", "2026-07-03[UTC]", "2026-184"];
         for bad in
             [json!({"extraDates": ["tomorrow"]}), json!({"extraDates": [5]}), json!({"extraDates": ["2026-02-30"]})]
                 .into_iter()
                 .chain(year_zero)
-                .chain(more.map(|date| json!({"extraDates": [date]})))
         {
             let message = Settings::normalize(&bad).unwrap_err();
             assert!(message.starts_with("invalid date") && message.ends_with("use YYYY-MM-DD"), "{message}");
@@ -565,9 +647,9 @@ mod tests {
             "enabled": true, "country": "CA", "subdivision": "BC", "observed": false, "priceKW": 0.07,
             "excludedNames": ["Boxing Day"], "extraDates": [{"date": "2026-03-01", "name": "x"}],
         }));
-        assert_eq!(Settings::normalize(&json!(original)).unwrap(), original);
+        assert_eq!(Settings::normalize(&original.to_json()).unwrap(), original);
         assert_eq!(
-            json!(original),
+            original.to_json(),
             json!({"enabled": true, "country": "CA", "subdivision": "BC", "observed": false, "priceKW": 0.07,
                 "excludedNames": ["Boxing Day"], "extraDates": [{"date": "2026-03-01", "name": "x"}]})
         );

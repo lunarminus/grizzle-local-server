@@ -22,19 +22,17 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-serde = { version = "1", features = ["derive", "rc"] }
+serde = "1"
 serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }
-indexmap = { version = "2", features = ["serde"] }
-ipnet = "2"
-percent-encoding = "2"
+indexmap = "2"
 rusqlite = { version = "0.43", features = ["bundled"] }
-jiff = { version = "1", default-features = false, features = ["std", "serde", "tz-fat", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-always"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+jiff = { version = "1", default-features = false, features = ["std", "tz-fat", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-always"] }
 openssl = "0.10"
 tokio-openssl = "0.6"
 miniz_oxide = "0.9"
 log = { version = "0.4", features = ["std"] }
 socket2 = "0.6"
-thiserror = "2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }

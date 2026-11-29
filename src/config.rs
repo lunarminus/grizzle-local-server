@@ -3,10 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ipnet::IpNet;
-
-use crate::net::{parse_network, split_url};
+use crate::net::{split_url, IpNet};
 use crate::value::clip;
+use crate::zone::Tz;
 
 /// Passwords this project has shipped in its documentation or compose file, plus the obvious ones.
 pub const WELL_KNOWN_PASSWORDS: [&str; 6] = ["grizzle", "change-me", "changeme", "password", "admin", "admin@local"];
@@ -225,7 +224,7 @@ impl Settings {
             words(&text("GRIZZLE_ALLOWED_HOSTS", "")).iter().map(|e| host_name(e)).filter(|n| !n.is_empty()).collect();
         let trusted_proxies = words(&text("GRIZZLE_TRUSTED_PROXIES", ""))
             .iter()
-            .map(|proxy| parse_network(proxy))
+            .map(|proxy| IpNet::parse(proxy))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|err| format!("GRIZZLE_TRUSTED_PROXIES: {err} (use addresses or networks such as 10.0.0.0/8)"))?;
         let allowed_chargers = words(&text("GRIZZLE_ALLOWED_CHARGERS", ""));
@@ -318,7 +317,7 @@ impl Settings {
                 placeholders.join(", ")
             ));
         }
-        if crate::zone::named(&self.timezone).is_err() {
+        if self.timezone.parse::<Tz>().is_err() {
             warnings.push(format!(
                 "timezone {:?} (TZ / GRIZZLE_TIMEZONE) is not a zone this system knows: schedules and rates for \
                  new stations will be evaluated in UTC. Use a name such as America/Denver",

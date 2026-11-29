@@ -3,8 +3,3 @@
 *.sh        text eol=lf
 Dockerfile  text eol=lf
 *.py        text eol=lf
-
-# The holiday table is one line of JSON followed by compressed data. Git judges a file by its first
-# 8,000 bytes, which here are all text, and would diff and merge the table line by line: a merge
-# of two regenerated tables has to be a conflict, never a mix of both.
-src/holidays.bin  binary

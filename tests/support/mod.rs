@@ -627,7 +627,7 @@ pub async fn charger(server: &TestServer, serial: &str) -> RawCharger {
 }
 
 fn now_iso() -> String {
-    grizzle_local::timeutil::iso_seconds(jiff::Timestamp::now())
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S.000Z").to_string()
 }
 
 /// What a [`FakeCharger`] is and has done. Tests read it, and may change it, through

@@ -5,21 +5,17 @@
 //! may hold a connector count in the billions, a status that isn't text, a schedule with a word
 //! where an hour belongs. Everything is therefore read field by field, typed and bounded, and what
 //! can't be used is repaired or dropped with a warning.
-//!
-//! Writing is derived: each struct is written with its fields in the order they are declared in,
-//! which is the order the Python versions wrote them in, and the tools read.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use serde::{Serialize, Serializer};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::config::Settings;
 use crate::holidays;
 use crate::logging::{printable, printable_value};
 use crate::schedules::{normalize_zone, zone_id, Zone, MAX_NAME_LENGTH};
-use crate::value::{clip, get, objects, opt_number, reading, small_int, text, to_float, truthy, Object};
+use crate::value::{clip, get, number, objects, opt_number, reading, small_int, text, to_float, truthy, Object};
 
 /// A Duo has 2 connectors; nothing in the family has more than a few.
 pub const MAX_CONNECTORS: i64 = 8;
@@ -44,7 +40,7 @@ pub const BOOT_FIELDS: [&str; 9] = [
     "meterSerialNumber",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Active,
     Inactive,
@@ -72,34 +68,16 @@ impl Mode {
     }
 }
 
-/// For `#[serde(serialize_with)]`: a float, or one there may not be, written as [`opt_number`] writes it.
-fn whole<S: Serializer>(value: &(impl Copy + Into<Option<f64>>), serializer: S) -> Result<S::Ok, S::Error> {
-    opt_number((*value).into()).serialize(serializer)
-}
-
-/// For `#[serde(serialize_with)]`: null, whatever the value.
-fn null<T, S: Serializer>(_: &T, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_unit()
-}
-
 /// The latest value of each thing a charger measures, and when it was measured.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Meter {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub energy_wh: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub power_w: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub current_a: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub current_offered_a: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub voltage_v: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature_c: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub soc: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
 }
 
@@ -157,11 +135,32 @@ impl Meter {
             at: get(saved, "at").as_str().map(|at| clip(at, 40).to_string()),
         }
     }
+
+    pub fn to_json(&self) -> Value {
+        let mut object = Map::new();
+        let fields = [
+            ("energy_wh", self.energy_wh),
+            ("power_w", self.power_w),
+            ("current_a", self.current_a),
+            ("current_offered_a", self.current_offered_a),
+            ("voltage_v", self.voltage_v),
+            ("temperature_c", self.temperature_c),
+            ("soc", self.soc),
+        ];
+        for (key, value) in fields {
+            if let Some(value) = value {
+                object.insert(key.to_string(), json!(value));
+            }
+        }
+        if let Some(at) = &self.at {
+            object.insert("at".to_string(), json!(at));
+        }
+        Value::Object(object)
+    }
 }
 
 /// A charging session in progress.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Transaction {
     pub id: i64,
     pub id_tag: Option<String>,
@@ -171,23 +170,17 @@ pub struct Transaction {
     /// difference between two readings of that clock.
     pub clock_start: Option<String>,
     /// The lifetime register when the session began, in Wh.
-    #[serde(serialize_with = "whole")]
     pub meter_start: Option<f64>,
     /// Wh delivered so far.
-    #[serde(serialize_with = "whole")]
     pub energy: f64,
-    #[serde(serialize_with = "whole")]
     pub power: f64,
     pub meter: Meter,
-    #[serde(rename = "priceKW")]
     pub price_kw: Option<f64>,
     pub price_total: f64,
     /// The session energy the cost so far accounts for.
     pub last_session_energy: f64,
     /// Whether this charger's MeterValues count from the start of the session. Decided once.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub session_relative_register: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<i64>,
 }
 
@@ -212,17 +205,38 @@ impl Transaction {
             duration: small_int(get(saved, "duration"), 0, i64::MAX),
         })
     }
+
+    pub fn to_json(&self) -> Value {
+        let mut object = json!({
+            "id": self.id,
+            "idTag": self.id_tag,
+            "startAt": self.start_at,
+            "clockStart": self.clock_start,
+            "meterStart": opt_number(self.meter_start),
+            "energy": number(self.energy),
+            "power": number(self.power),
+            "meter": self.meter.to_json(),
+            "priceKW": self.price_kw,
+            "priceTotal": self.price_total,
+            "lastSessionEnergy": self.last_session_energy,
+        });
+        if let Some(relative) = self.session_relative_register {
+            object["sessionRelativeRegister"] = json!(relative);
+        }
+        if let Some(duration) = self.duration {
+            object["duration"] = json!(duration);
+        }
+        object
+    }
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct Connector {
     pub id: i64,
     pub status: Option<String>,
     pub error_code: Option<String>,
     pub status_changed_at: Option<String>,
     pub mode: Mode,
-    #[serde(serialize_with = "whole")]
     pub power: f64,
     pub transaction: Option<Transaction>,
     pub last_meter: Meter,
@@ -231,14 +245,11 @@ pub struct Connector {
     pub next_schedule_time: Option<String>,
     /// When RemoteStartTransaction was last tried. Never saved: it means nothing after a restart,
     /// and carried over it could look like "tried a moment ago" for days.
-    #[serde(serialize_with = "null")]
     pub last_remote_start: Option<Instant>,
-    #[serde(serialize_with = "null")]
     pub last_remote_stop: Option<Instant>,
     pub vendor_error_code: Option<String>,
     pub info: Option<String>,
     /// The last finished session as it stood when it ended.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_session: Option<Value>,
 }
 
@@ -285,28 +296,44 @@ impl Connector {
             last_session: Some(get(saved, "lastSession")).filter(|v| v.is_object()).cloned(),
         }
     }
+
+    pub fn to_json(&self) -> Value {
+        let mut object = json!({
+            "id": self.id,
+            "status": self.status,
+            "errorCode": self.error_code,
+            "statusChangedAt": self.status_changed_at,
+            "mode": self.mode.as_str(),
+            "power": number(self.power),
+            "transaction": self.transaction.as_ref().map(Transaction::to_json),
+            "lastMeter": self.last_meter.to_json(),
+            "totalEnergyWh": self.total_energy_wh,
+            "isActiveBySchedule": self.is_active_by_schedule,
+            "nextScheduleTime": self.next_schedule_time,
+            "lastRemoteStart": null,
+            "lastRemoteStop": null,
+            "vendorErrorCode": self.vendor_error_code,
+            "info": self.info,
+        });
+        if let Some(session) = &self.last_session {
+            object["lastSession"] = session.clone();
+        }
+        object
+    }
 }
 
-/// What kind of charger a station is.
-#[derive(Debug, Clone, Serialize)]
-pub struct Model {
-    pub name: String,
-    pub code: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct Station {
     pub id: String,
     pub display_name: String,
     pub timezone: String,
     pub currency: String,
     /// The base price per kWh.
-    #[serde(rename = "priceKW", serialize_with = "whole")]
     pub price_kw: f64,
     /// What the charger said about itself in its last BootNotification.
     pub boot: Object,
     pub first_seen: Option<String>,
+    pub last_seen: Option<String>,
     pub connector_count: i64,
     pub connectors: BTreeMap<i64, Connector>,
     /// The owner's current limit in amps, if one is set.
@@ -316,42 +343,29 @@ pub struct Station {
     pub dip_switch_current_limit: Option<i64>,
     pub max_current: i64,
     pub min_current: i64,
-    pub model: Model,
-    #[serde(rename = "pricesByZone")]
+    pub model_name: String,
+    pub model_code: String,
     pub zones: Vec<Zone>,
     /// The charger's configuration keys as it reported them: text, or null.
     pub config: Object,
     /// Whether a limit of ours is in force on the charger (and so has to be lifted when nothing
     /// asks for one any more).
     pub limit_in_force: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_seen: Option<String>,
-    /// How the charger last connected, for tools/firmware_capture.py. Never shown by the API.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ocpp_handshake: Option<Value>,
     /// The idTag the charger's own configuration names for remote starts.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub id_tag: Option<String>,
     /// The Auth key this station is pinned to. Never shown by the API.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub ocpp_auth_key: Option<String>,
     /// The station has connected without a key, so a key presented later is not pinned.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ocpp_keyless: bool,
+    /// How the charger last connected, for tools/firmware_capture.py. Never shown by the API.
+    pub ocpp_handshake: Option<Value>,
     /// The owner set the connector count or current bounds: don't take them from the model again.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub model_locked: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub data_transfers: Vec<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostics_status: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub firmware_status: Option<String>,
-    #[serde(rename = "holidaysSettings", skip_serializing_if = "Option::is_none")]
     pub holidays: Option<holidays::Settings>,
 }
 
@@ -444,7 +458,8 @@ impl Station {
             dip_switch_current_limit: None,
             max_current: settings.default_max_current,
             min_current: settings.default_min_current,
-            model: Model { name: "Grizzl-E".to_string(), code: String::new() },
+            model_name: "Grizzl-E".to_string(),
+            model_code: String::new(),
             zones: Vec::new(),
             config: Object::new(),
             limit_in_force: false,
@@ -553,10 +568,8 @@ impl Station {
             dip_switch_current_limit: amps("dipSwitchCurrentLimit"),
             max_current: amps("maxCurrent").unwrap_or(settings.default_max_current),
             min_current: amps("minCurrent").unwrap_or(settings.default_min_current),
-            model: Model {
-                name: text(get(model, "name"), 100).filter(|n| !n.is_empty()).unwrap_or_else(|| "Grizzl-E".into()),
-                code: text(get(model, "code"), 100).unwrap_or_default(),
-            },
+            model_name: text(get(model, "name"), 100).filter(|n| !n.is_empty()).unwrap_or_else(|| "Grizzl-E".into()),
+            model_code: text(get(model, "code"), 100).unwrap_or_default(),
             zones,
             config: clean_config(&Value::from(config_items)),
             limit_in_force: match saved.get("limitInForce") {
@@ -581,6 +594,49 @@ impl Station {
             firmware_status: string("firmwareStatus", 32),
             holidays,
         }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let connectors: Object = self.connectors.iter().map(|(id, c)| (id.to_string(), c.to_json())).collect();
+        let mut object = json!({
+            "id": self.id,
+            "displayName": self.display_name,
+            "timezone": self.timezone,
+            "currency": self.currency,
+            "priceKW": number(self.price_kw),
+            "boot": self.boot,
+            "firstSeen": self.first_seen,
+            "connectorCount": self.connector_count,
+            "connectors": connectors,
+            "currentLimit": self.current_limit,
+            "appliedLimit": self.applied_limit,
+            "dipSwitchCurrentLimit": self.dip_switch_current_limit,
+            "maxCurrent": self.max_current,
+            "minCurrent": self.min_current,
+            "model": {"name": self.model_name, "code": self.model_code},
+            "pricesByZone": self.zones,
+            "config": self.config,
+            "limitInForce": self.limit_in_force,
+        });
+        let map = object.as_object_mut().expect("an object");
+        let mut optional = |key: &str, value: Option<Value>| {
+            if let Some(value) = value {
+                map.insert(key.to_string(), value);
+            }
+        };
+        optional("lastSeen", self.last_seen.clone().map(Value::from));
+        optional("ocppHandshake", self.ocpp_handshake.clone());
+        optional("idTag", self.id_tag.clone().map(Value::from));
+        optional("ocppAuthKey", self.ocpp_auth_key.clone().map(Value::from));
+        optional("ocppKeyless", self.ocpp_keyless.then_some(Value::Bool(true)));
+        optional("modelLocked", self.model_locked.then_some(Value::Bool(true)));
+        optional("status", self.status.clone().map(Value::from));
+        optional("errorCode", self.error_code.clone().map(Value::from));
+        optional("dataTransfers", (!self.data_transfers.is_empty()).then(|| Value::from(self.data_transfers.clone())));
+        optional("diagnosticsStatus", self.diagnostics_status.clone().map(Value::from));
+        optional("firmwareStatus", self.firmware_status.clone().map(Value::from));
+        optional("holidaysSettings", self.holidays.as_ref().map(holidays::Settings::to_json));
+        object
     }
 
     /// The connector, created if it doesn't exist yet. `Err` unless `cid` is 1..=MAX_CONNECTORS:
@@ -621,22 +677,9 @@ mod tests {
         station.holidays = Some(holidays::Settings::normalize(&json!({"enabled": true, "country": "US"})).unwrap());
         station.zones.push(normalize_zone(&json!({"allDay": true, "priceKW": 0.2}), 8, 100).unwrap());
         station.zones[0].insert("_id".into(), json!("z1"));
-        let saved = json!(station);
+        let saved = station.to_json();
         let again = Station::from_saved("GRD-1", saved.as_object().unwrap(), &settings);
-        assert_eq!(json!(again), saved);
-        // In the order the Python versions wrote: here that is the order the fields are declared in.
-        let keys = |value: &Value| value.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>().join(" ");
-        assert_eq!(
-            keys(&saved),
-            "id displayName timezone currency priceKW boot firstSeen connectorCount connectors currentLimit \
-             appliedLimit dipSwitchCurrentLimit maxCurrent minCurrent model pricesByZone config limitInForce \
-             ocppAuthKey holidaysSettings"
-        );
-        assert_eq!(
-            keys(&saved["connectors"]["1"]),
-            "id status errorCode statusChangedAt mode power transaction lastMeter totalEnergyWh isActiveBySchedule \
-             nextScheduleTime lastRemoteStart lastRemoteStop vendorErrorCode info"
-        );
+        assert_eq!(again.to_json(), saved);
         assert_eq!(saved["connectors"]["1"]["mode"], "Active");
         assert_eq!(saved["priceKW"], 0);
         assert_eq!(saved["limitInForce"], false);
@@ -680,7 +723,7 @@ mod tests {
         assert_eq!(station.connectors.keys().copied().collect::<Vec<_>>(), [1, 2]);
         assert_eq!((station.id_tag.clone(), station.ocpp_auth_key.clone()), (None, None));
         assert!(station.boot.is_empty() && station.config.is_empty());
-        assert_eq!((station.model.name.as_str(), station.model.code.as_str()), ("Grizzl-E", ""));
+        assert_eq!((station.model_name.as_str(), station.model_code.as_str()), ("Grizzl-E", ""));
 
         let one = &station.connectors[&1];
         assert_eq!((one.mode, one.status.clone(), one.power, one.total_energy_wh), (Mode::Active, None, 0.0, None));

@@ -5,8 +5,8 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{Duration as Span, Timelike, Utc};
 use grizzle_local::controller::{CommandError, Controller};
-use jiff::{Timestamp, ToSpan};
 use serde_json::{json, Value};
 
 use support::{controller, wait_for, FakeCharger, FakeOptions, TestServer, EMAIL, PASSWORD};
@@ -162,9 +162,9 @@ async fn schedule_mode_follows_windows() {
     let charger = FakeCharger::connect(&server, SERIAL).await;
     let token = server.login().await;
     // A window that is not active right now: it starts in two hours and is half an hour long.
-    let denver = grizzle_local::zone::named("America/Denver").unwrap();
-    let later = Timestamp::now().to_zoned_datetime(denver) + 2.hours();
-    let end = &later + 30.minutes();
+    let denver: grizzle_local::zone::Tz = "America/Denver".parse().unwrap();
+    let later = Utc::now().with_timezone(&denver) + Span::hours(2);
+    let end = later + Span::minutes(30);
     let closed = json!({
         "name": "Later",
         "startHours": later.hour(), "startMinutes": later.minute(),

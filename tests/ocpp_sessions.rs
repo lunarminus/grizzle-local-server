@@ -10,12 +10,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use grizzle_local::controller::Controller;
 use grizzle_local::ocpp::MAX_FRAME_DEPTH;
 use grizzle_local::state::Transaction;
 use grizzle_local::store::{Sample, Store};
-use grizzle_local::timeutil::{iso_seconds, parse_iso, seconds_between, utc};
-use jiff::{SignedDuration, Timestamp};
+use grizzle_local::timeutil::parse_iso;
 use serde_json::{json, Value};
 
 use support::{
@@ -435,7 +435,7 @@ fn a_session_reported_by_an_unset_clock_keeps_its_length() {
     let recorded = session(&controller, 1);
     assert_eq!(recorded["duration_s"], 90 * 60);
     let start_at = parse_iso(recorded["start_at"].as_str().unwrap()).unwrap();
-    assert!(seconds_between(start_at, utc(Timestamp::now())).abs() < 60); // the dates are ours
+    assert!((Utc::now() - start_at).num_seconds().abs() < 60); // the dates are ours
 
     // With a sane clock nothing changes; and a clock that runs backwards is not believed.
     started(8000, "2026-11-08T16:12:17Z");
@@ -651,7 +651,8 @@ fn pruning_removes_what_is_older_than_the_limit_and_nothing_else() {
     let rows: Vec<Sample> = (0..)
         .zip(days_ago)
         .map(|(n, days)| {
-            let at = iso_seconds(Timestamp::now() - SignedDuration::from_secs((days * 86_400.0) as i64));
+            let at = Utc::now() - chrono::Duration::seconds((days * 86_400.0) as i64);
+            let at = at.format("%Y-%m-%dT%H:%M:%S.000Z").to_string();
             Sample { station: SERIAL.to_string(), connector: 1, at, voltage_v: Some(f64::from(n)), ..Sample::default() }
         })
         .collect();
