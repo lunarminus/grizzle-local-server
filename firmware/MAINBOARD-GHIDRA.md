@@ -17,6 +17,20 @@ the UART, or does the main board enforce charging safety independently?*
   **Use this one.**
 - `mainboard_GRD077L.bin` — the raw archive entry (`0xDC` header + image), reference only.
 
+> **⚠️ Correction (2026-12): these files are NOT byte-faithful.** The container's filesystem is
+> **SPIFFS**, and both `mainboard_*.bin` were produced by a *contiguous carve* of the SPIFFS region,
+> so they include SPIFFS framing: the "`0xDC` wrapper header" is actually a SPIFFS object-index /
+> page-pointer list (not a firmware header), and the image contains **16 regularly-spaced ~222-byte
+> `0xFF` runs** (≈5.6% of it) where SPIFFS object-lookup/erased-page tails were carved in place of
+> real bytes. Proof it is not faithful: a live `BL` in the image targets flash `0x0800be8c`, which
+> lands in one of those all-`0xFF` runs — firmware cannot branch into erased flash. These holes are
+> **not removable** (deleting them breaks the vector table and every absolute cross-reference), so
+> deep tracing across them is unreliable. A byte-faithful image needs one of: (a) a real **SPIFFS
+> extraction** with the correct geometry (`mkspiffs`/`spiffs` tooling or a SPIFFS parser — the
+> `littlefs-python` route does **not** apply, it is not littlefs), (b) an **SWD/ST-Link dump** off
+> the hardware (RDP permitting), or (c) a **capture of the bytes the ESP32 streams to the STM
+> bootloader** over UART during an update. See `OPEN-FIRMWARE.md`.
+
 ## A. Import
 
 1. `File ▸ Import File` → `mainboard_code_08000000.bin`.
