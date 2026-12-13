@@ -12,28 +12,29 @@ the UART, or does the main board enforce charging safety independently?*
 
 ## Files (in `firmware/mainboard/`, git-ignored)
 
-- **`mainboard_code_08000000.bin`** — the image with its `0xDC`-byte wrapper header stripped,
-  so the **vector table is at file offset 0** and it loads cleanly at `0x08000000`.
-  **Use this one.**
-- `mainboard_GRD077L.bin` — the raw archive entry (`0xDC` header + image), reference only.
+- **`GRD077L-01.10.0.clean.bin`** — the **byte-faithful** main-board image (63044 B, sha256
+  `401f5a04e037f6be745c3d426a18109480211f1fa450d202bf524c41ef83ef67`), vector table at file
+  offset 0, loads at `0x08000000`, **zero `0xFF` holes.** **Use this one.** Produce it with:
+  `python3 -I firmware/spiffs_extract.py firmware/UDGRW070L-04.03.2.bin --name /update/GRD077L-01.10.0.bin --out firmware/mainboard/GRD077L-01.10.0.clean.bin`
+- `mainboard_code_08000000.bin`, `mainboard_GRD077L.bin` — **superseded**, do not use (see below).
 
-> **⚠️ Correction (2026-12): these files are NOT byte-faithful.** The container's filesystem is
-> **SPIFFS**, and both `mainboard_*.bin` were produced by a *contiguous carve* of the SPIFFS region,
-> so they include SPIFFS framing: the "`0xDC` wrapper header" is actually a SPIFFS object-index /
-> page-pointer list (not a firmware header), and the image contains **16 regularly-spaced ~222-byte
-> `0xFF` runs** (≈5.6% of it) where SPIFFS object-lookup/erased-page tails were carved in place of
-> real bytes. Proof it is not faithful: a live `BL` in the image targets flash `0x0800be8c`, which
-> lands in one of those all-`0xFF` runs — firmware cannot branch into erased flash. These holes are
-> **not removable** (deleting them breaks the vector table and every absolute cross-reference), so
-> deep tracing across them is unreliable. A byte-faithful image needs one of: (a) a real **SPIFFS
-> extraction** with the correct geometry (`mkspiffs`/`spiffs` tooling or a SPIFFS parser — the
-> `littlefs-python` route does **not** apply, it is not littlefs), (b) an **SWD/ST-Link dump** off
-> the hardware (RDP permitting), or (c) a **capture of the bytes the ESP32 streams to the STM
-> bootloader** over UART during an update. See `OPEN-FIRMWARE.md`.
+> **⚠️ Why the old `mainboard_*.bin` are wrong (resolved 2026-12).** The container's filesystem is
+> **SPIFFS**, and both old files were a *contiguous carve* of the SPIFFS region, so they carried
+> SPIFFS framing inline: the "`0xDC` wrapper header" is a SPIFFS object-index-header page (not a
+> firmware header), and the file is stored as **252 scattered data pages**, each with a 5-byte
+> page header, so a contiguous read interleaves page headers and object-lookup pages with the data
+> — showing up as **16 regularly-spaced ~222-byte `0xFF` runs** (≈5.6%). Proof it was not faithful:
+> a live `BL` targets flash `0x0800be8c`, which was all-`0xFF` in the carve. **This is now fixed:**
+> `firmware/spiffs_extract.py` walks the SPIFFS (page 256, block 4096; data pages ordered by
+> `span_ix`, 5-byte headers stripped) and reconstructs the hole-free 63044-byte image above — verified
+> by the correct vector table, all 252 spans present, zero holes, and real code at `0x0800be8c`.
+> (`littlefs-python` does **not** apply — it is SPIFFS, not littlefs.) An **SWD/ST-Link dump** or a
+> **capture of the ESP32→STM bootloader UART** remain alternative routes. See `OPEN-FIRMWARE.md`.
 
 ## A. Import
 
-1. `File ▸ Import File` → `mainboard_code_08000000.bin`.
+1. `File ▸ Import File` → `GRD077L-01.10.0.clean.bin` (the hole-free image; the old
+   `mainboard_code_08000000.bin` is superseded).
 2. **Format:** `Raw Binary`.
 3. **Language:** `ARM:LE:32:Cortex` — in the picker: Processor `ARM`, Variant **`Cortex`**,
    Size `32`, Endian `little`. (The `Cortex` variant selects Thumb decoding — essential; a
