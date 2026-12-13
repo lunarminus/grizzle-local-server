@@ -29,12 +29,20 @@ Only `ftp`, `http` and `https` locations are downloaded, up to `--max-size`.
 - Delivered over **FTP** (`ftp://<do-host>/files/UDGRW070L-04.03.2.bin`), ~3.29 MB.
 - A United Chargers **"UC" OTA container** (first 4 bytes `55 43 00 00`), **not** a bare ESP32
   image (no `0xE9` at offset 0). It wraps, in one file:
-  - the ESP32 Wi-Fi application (ESP-IDF v4.4.4) — version `UDGRW070L-04.03.2`;
-  - a littlefs filesystem (`profilesDUO.bin`, logs);
-  - the STM32 power-board image (`stm.bin` / `stm730.bin`);
-  - the main-board image (`/update/GRD077L-01.10.0.bin`) — version `GRD077L-01.10.0`.
-- Header carries a 64-char ASCII sha256 at offset 16 (covered region not reverse-engineered) and a
-  32-byte trailer.
+  - a fixed **0x400-byte header** (see below);
+  - a ~2 MiB **SPIFFS** filesystem (the gzipped web-UI assets) that also holds the main-board
+    image `/update/GRD077L-01.10.0.bin` as SPIFFS object `0x15` — version `GRD077L-01.10.0`;
+  - the ESP32 Wi-Fi application (ESP-IDF v4.4.4) at offset `0x200400` — version `UDGRW070L-04.03.2`
+    — with its own **appended SHA-256** as the file's last 32 bytes.
+- **Header (0x400 bytes):** magic `55 43 00 00` (`UC\0\0`) @0x00; `u16`@0x04 = `0x0020`; `u32`@0x06 =
+  the ESP-app byte size (`0x121FE0`); 6 undecoded bytes @0x0a (`UD\0LR\0`); **two concatenated
+  32-char ASCII MD5s** @0x10 — `MD5(ESP-app region)` ‖ `MD5(SPIFFS region)` — **not** a single
+  SHA-256; `0x50`–`0x400` is `0xFF` padding.
+- **Corrections to earlier notes:** that 64-hex field is two MD5s, **not** a SHA-256; the "32-byte
+  trailer" is the ESP app's own appended SHA-256, not a container field; there is **no separate
+  `stm.bin`/`stm730.bin` sub-image** (those are ESP32 runtime filenames) and `profilesDUO.bin`/logs
+  are created on the device, not shipped. Integrity is unkeyed only (magic + CRC + the two MD5s + a
+  `GRx077` model-string check) — **no cryptographic signature.** See `OPEN-FIRMWARE.md`.
 - Baked-in hosts: `ocpp.unitedchargers.com` (+ `-stage`, `-dev`), confirming the DNS-override route.
 
 ## ⚠️ Installing is a separate, risky step — not done here

@@ -198,9 +198,20 @@ base `0x08000000`, 226 functions; vector table SP `0x20040000` / reset `0x0800f1
 ---
 
 ## Image layout
-- `UC\0\0` container (0x000–0x400 header incl. an ASCII SHA-256), then ~2 MiB region
-  (littlefs/web assets + main-board `GRD077L-01.10.0` image), then the ESP32 app at
-  `0x200400`.
+- `UC\0\0` container: a fixed **0x400-byte header**, then a ~2 MiB **SPIFFS** region (web-UI
+  assets + the main-board `GRD077L-01.10.0` image, stored as SPIFFS object `0x15`), then the
+  ESP32 app at `0x200400` (with its own SHA-256 appended as the last 32 bytes).
+- **Header (corrected 2026-12):** the 64 ASCII-hex chars at offset `0x10` are **two concatenated
+  MD5 digests** — `MD5(ESP-app region)` ‖ `MD5(SPIFFS region)` — **not** a single SHA-256 (as the
+  `.bin.json` and earlier notes stated). Other fields: `u16`@0x04 = `0x0020`; `u32`@0x06 = ESP-app
+  byte size (`0x121FE0`); 6 undecoded bytes @0x0a; `0x50`–`0x400` is `0xFF` padding. The "32-byte
+  trailer" of earlier notes is the ESP app's own appended SHA-256, not a container field. There is
+  **no separate `stm.bin`/`stm730.bin` sub-image** (runtime filenames only); `profilesDUO.bin`/logs
+  are device-created, not shipped.
+- The filesystem is **SPIFFS, not littlefs** (no littlefs superblock; `littlefs-python` will not
+  mount it; block starts are SPIFFS object-lookup tables). The `firmware/mainboard/*.bin` files are
+  therefore a *contiguous carve* that includes SPIFFS framing and is **not byte-faithful** — see
+  the note in `MAINBOARD-GHIDRA.md` and `OPEN-FIRMWARE.md`.
 - ESP32 app: ESP-IDF v4.4.4, chip_id 0 (ESP32), 5 segments (DROM `0x3f400020`, DRAM
   `0x3ffb0000`, IRAM `0x40080000`+`0x400870cc`, IROM/text `0x400d0020`), SHA-256 appended.
 
