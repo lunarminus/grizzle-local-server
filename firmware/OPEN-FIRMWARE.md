@@ -37,9 +37,13 @@ The ESP32 app is C++ speaking OCPP over a TLS WebSocket on the standard IDF stac
   carve* of the SPIFFS region and therefore include SPIFFS framing (the "0xDC header" is a SPIFFS
   object-index/page-pointer list; ~16 regularly-spaced ~222-byte `0xFF` runs are object-lookup /
   erased-page tails). They are **not byte-faithful** (a live `BL` targets flash `0x0800be8c`, which
-  is all-`0xFF` in the carve — firmware can't branch into erased flash). A faithful STM image needs
-  a real **SPIFFS** extraction (`mkspiffs`/a SPIFFS parser), an **SWD/ST-Link** dump off the
-  hardware, or a **capture of the ESP32→STM bootloader UART** during an update.
+  is all-`0xFF` in the carve — firmware can't branch into erased flash). **A faithful extraction is
+  now implemented:** `firmware/spiffs_extract.py` walks the SPIFFS (page 256 / block 4096; data
+  pages ordered by `span_ix`, 5-byte headers stripped) and reconstructs the hole-free 63044-byte
+  image `mainboard/GRD077L-01.10.0.clean.bin` (sha256 `401f5a04e037f6be745c3d426a18109480211f1fa450d202bf524c41ef83ef67`) —
+  verified by the correct vector table, all 252 spans present, zero holes, and real code at
+  `0x0800be8c`. An **SWD/ST-Link** dump or a **capture of the ESP32→STM bootloader UART** remain
+  alternatives (and would confirm the SPIFFS copy equals what actually runs).
 
 ## 3. Recommended project shape: replace ONLY the ESP32
 
@@ -75,8 +79,13 @@ The STM32 genuinely does independent sensing/sequencing (confirmed: ADC current/
 `0x08001d74`; CP PWM on TIM1/TIM8; GPIO input feedback; a per-connector request→validate→activate
 state machine at `0x0800c106`/`0x0800cde0`). That supports *"leans safe-by-design."* **But it is not
 proven**: the actual contactor GPIO drive was never located (reached via HAL lookup tables, not
-literals), and ~5.6% of the carved image is SPIFFS-framing `0xFF` so the UART→contactor path can be
-neither traced nor excluded. Therefore keep the STM32 stock **because you must not disturb the
+literals), and the earlier carve had ~5.6% SPIFFS-framing `0xFF` right inside the CP/EVSE control
+functions, so the UART→contactor path could be neither traced nor excluded. **That extraction defect
+is now fixed** (the hole-free `GRD077L-01.10.0.clean.bin`, §2 — the connector gates at
+`0x0800c106`/`0x0800cde0` and `0x0800be8c` now decode whole), so a focused re-trace of
+`uart_cmd_handler → request flag → validated activation → contactor GPIO` on the clean image is the
+recommended next step to upgrade the verdict from "leans safe-by-design" to proven. Until then, keep
+the STM32 stock **because you must not disturb the
 certified safety path and cannot prove it safe to replace** — and write the open ESP32 app
 **defensively**: never assume the STM32 will catch an unsafe setpoint/enable.
 
@@ -152,9 +161,10 @@ image won't boot, so you couldn't swap-and-reflash. On today's unsigned units, t
   keep-it-stock plan; limits recovery).
 - **UART wire format** — not static; needs the live capture (§4).
 - **STM32 safety independence** — "leans safe-by-design, not proven"; residual risk if the open ESP
-  app misbehaves.
-- **Faithful STM image** — the carved `mainboard/*.bin` are SPIFFS-contaminated; need SPIFFS
-  extraction or a hardware dump (§2).
+  app misbehaves. Now re-traceable on the clean image (§2, §5).
+- ~~**Faithful STM image**~~ — **RESOLVED:** `firmware/spiffs_extract.py` produces the hole-free
+  `mainboard/GRD077L-01.10.0.clean.bin` (sha256 `401f5a04…ef83ef67`). An SWD dump would still confirm
+  the SPIFFS copy equals what runs on silicon.
 - **Legal/safety** — replacing firmware voids UL 2594 / CSA C22.2 No.280 listing (NEC 625, 110.3(B)).
 
 ## 9. Reusable open-source building blocks
