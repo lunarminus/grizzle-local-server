@@ -154,7 +154,11 @@ is a per-registration nonce, not an auth token, so impact is low (hygiene).
 `time.google.com` (`0x3f40d314`) over unauthenticated SNTP; a network attacker can spoof
 device time (could affect TLS validity windows or schedules). Low.
 
-### Finding 6 Part B — main-board Ghidra Cortex-M pass (2026-11-11) — **leans safe-by-design, NOT proven**
+### Finding 6 Part B — main-board Ghidra Cortex-M pass (2026-11-11) — **leans safe-by-design, NOT proven** — *SUPERSEDED by Part C*
+> **Superseded (2026-12-13).** Part B ran on the contaminated carve, which diverges from the true
+> image at offset `0x0fb`; every Part B address above that (e.g. `FUN_08008746`, `0x80020a0`) is
+> offset and unreliable. The question is now **resolved** on the clean image — see **Part C**.
+
 The STM32F4 main board was imported into Ghidra correctly this time (`ARM:LE:32:Cortex`,
 base `0x08000000`, 226 functions; vector table SP `0x20040000` / reset `0x0800f1e9` verified)
 — superseding the REA pass, which had mis-loaded it as ARM mode. What the analysis shows:
@@ -188,6 +192,68 @@ base `0x08000000`, 226 functions; vector table SP `0x20040000` / reset `0x0800f1
   `FUN_08007bf4`) and check whether it writes a setpoint variable or ever calls `FUN_08008746`
   directly; identify the contactor pin among the `FUN_08008746` callers and confirm its guard
   chain includes CP-state + over-current, not just UART state. See `MAINBOARD-GHIDRA.md`.
+
+### Finding 6 Part C — contactor safety trace on the *clean* image (2026-12-13) — **CONFIRMED: safe-by-design**
+
+Re-done on the byte-faithful `GRD077L-01.10.0.clean.bin` (sha256 `401f5a04…ef83ef67`), which Part B
+could not use. Method: Capstone Thumb-2 (`ARM:LE:32` decoding is wrong here) over the clean image,
+3 parallel mappers (UART RX path / contactor GPIO drive / interlocks) → a synthesis that built the
+actual path → a 3-lens adversarial verification (bypass-hunter, interlock-soundness, method-audit).
+**All three verifiers returned refuted = false.**
+
+**Verdict: a UART command from the ESP32 cannot force the contactor closed.** It can request/deny
+charging, flip software enable/stop bits, set the advertised current, and wake the connector state
+machine — but every contactor close is gated by the STM32's own physical inputs, which the ESP32 can
+neither forge nor override.
+
+- **One choke point.** The contactor/relay pins are **GPIOB PB2/PB10/PB11/PB12** (relay group 1 =
+  PB10/PB11, group 2 = PB12/PB2), driven high only by four BSRR "set" leaves
+  (`0x0800a0bc/0cc/dc/e8`), each with **exactly one caller**, inside the two close routines
+  `0x08004db4`/`0x08004de0`, reached only from the energize routine `0x08004da4`. No comms/UART
+  function writes these pins; `HAL_GPIO_WritePin` (`0x08007bd0`, `str r1,[r0,#0x18]` → `GPIOx_BSRR`)
+  is otherwise called only by boot `MX_GPIO_Init` and the LED/UI code (GPIOC). Boot drives all four
+  pins **low** (`MX_GPIO_Init` `0x08007cc2`, GPIOB mask `0x1c04`) → **fail-open**.
+- **Gate 1 — live CP-pilot ADC** (dominant path). The energize handler `0x0800415a` runs only on
+  connector event bit8 (`0x100`); the only two sites that post bit8 to a connector sit behind a
+  `tbb` indexed by the CP classifier `0x08009e92` (table `04 03 07 07 29 29` at
+  `0x08004100`/`0x08004448`): only CP class 2/3 (J1772 State B-low/State C — vehicle present &
+  requesting) energize; class 0/1 (State A, no vehicle) never do; class 4/5 (State D/short) fault.
+  The CP sample (`0x20002e28 +0xabe…`) is written by the **sensor filter task `0x08000e4c`**
+  (19-sample ADC average) — not by any UART path.
+- **Gate 2 — hardware GFCI/RCD counter** (`engage` path). The engage routine `0x0800462a` hard-gates
+  on `ctx+0x928 >= 0xf → fault` (`0x08004638 cmp #0xf; bhs`); that counter is incremented only by the
+  EXTI fault ISR `0x08004ec2` (hardware IRQ lines EXTI1 conn A / EXTI9_5 line 7 conn B). It then
+  closes in stages with a ~300 ms delay and a relay-weld/feedback check (`ctx+0x2c`), opening both
+  relays on a bad reading.
+- **What UART can touch** is request/config only: the enable/start command (magic `0x4321`,
+  `0x080067a0`) sets stop/enable bits and posts FSM wake events (bit3/bit6 — **never** bit1/bit8 to a
+  connector); current-limit/CP-duty config changes magnitude, not whether the contactor closes. The
+  software stop predicate `0x08002fbe` is **deny-only** — it can block a close, never cause one.
+
+**Corrections the verifiers made to the synthesis (verdict unchanged):** the CP sample *is* written
+by code (sensor task `0x08000e4c`), not "pure DMA / no writer" — still ADC-sourced, still not
+UART-forgeable; and there are **two** energize paths (bit8 = CP-gated; `engage`/bit1 = GFCI-gated,
+with no inline CP re-check).
+
+**Residual risk (why "static-proven," not "field-proven"):**
+- The `engage` path has no inline CP re-check; safety there rests on the negative "no UART path posts
+  bit1/bit8 to a *connector* event group," verified across 85+ post sites (high confidence, not
+  absolute). Any future firmware adding an un-gated bit8/bit1 poster would bypass the CP gate.
+- A UART session reset zeroes the *accumulated* GFCI counter; a live fault re-trips via EXTI through
+  the staged close + weld check, so it is transient, not a force-close.
+- Commands magic `0xf7` and `0xc0/0xc1/0xd0/0xe0` were excluded by callee/leaf/post scans (none call
+  the contactor leaves/engage/energize or post bit1/bit8), not read instruction-by-instruction; `0xe0`
+  only copies CP telemetry *out*.
+- Which exact GPIOB line is the AC pole vs CP-enable/precharge is not resolvable from code (all four
+  gated identically).
+- **Recommend a bench confirmation** (CP simulator + GFCI injection; no vehicle, no mains): verify the
+  board never energizes without a real State-C pilot and opens on GFCI.
+
+**Bottom line:** the stock STM32 is a genuine independent safety supervisor — this **validates
+"replace only the ESP32, keep the STM32 stock."** The open ESP32 app must still be written
+defensively (it owns OCPP/UI and can deny or mis-request, just not force a close). Object map: connA
+ctx `0x20001ac0`, connB ctx `0x20002474`, global cmd obj `0x20003920`, CP/ADC sensor obj
+`0x20002e28`, comms task `0x200054d8`. Reproduce with `firmware/stm_safety_trace.md`.
 
 ### Rejected during adversarial review (recorded to avoid re-reporting)
 - *"`/pageEvent` injects commands to the STM32 over UART (`S_RX`)"* — **false positive**:
