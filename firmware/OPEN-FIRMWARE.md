@@ -75,19 +75,23 @@ STM32 may be read-out-protected (RDP) and un-reflashable, and it voids the safet
 
 ## 5. Safety posture (honest)
 
-The STM32 genuinely does independent sensing/sequencing (confirmed: ADC current/voltage scaling at
-`0x08001d74`; CP PWM on TIM1/TIM8; GPIO input feedback; a per-connector request→validate→activate
-state machine at `0x0800c106`/`0x0800cde0`). That supports *"leans safe-by-design."* **But it is not
-proven**: the actual contactor GPIO drive was never located (reached via HAL lookup tables, not
-literals), and the earlier carve had ~5.6% SPIFFS-framing `0xFF` right inside the CP/EVSE control
-functions, so the UART→contactor path could be neither traced nor excluded. **That extraction defect
-is now fixed** (the hole-free `GRD077L-01.10.0.clean.bin`, §2 — the connector gates at
-`0x0800c106`/`0x0800cde0` and `0x0800be8c` now decode whole), so a focused re-trace of
-`uart_cmd_handler → request flag → validated activation → contactor GPIO` on the clean image is the
-recommended next step to upgrade the verdict from "leans safe-by-design" to proven. Until then, keep
-the STM32 stock **because you must not disturb the
-certified safety path and cannot prove it safe to replace** — and write the open ESP32 app
-**defensively**: never assume the STM32 will catch an unsafe setpoint/enable.
+**The STM32 is an independent safety supervisor — statically confirmed.** The full UART→contactor
+trace on the clean image (`GRD077L-01.10.0.clean.bin`), with 3-lens adversarial verification (all
+refuted = false), shows **a UART command from the ESP32 cannot force the contactor closed**
+(SECURITY-FINDINGS.md Finding 6 Part C; reproduce via `stm_safety_trace.md`). UART can request/deny
+charging, flip software enable/stop bits and set the advertised current, but every contactor close
+(GPIOB PB2/PB10/PB11/PB12, sole driver `HAL_GPIO_WritePin` `0x08007bd0`, reached only from energize
+`0x08004da4`) is gated by the STM32's own physical inputs: the **live CP-pilot ADC** classification
+(only J1772 State B-low/C energize; CP sample is ADC-sourced, not UART-writable) and the **hardware
+GFCI/RCD fault counter** (EXTI ISR `0x08004ec2`). Boot leaves the pins low → **fail-open**. Software
+stop gates are deny-only.
+
+This is a *static* proof, so the honest caveats remain: the `engage` path does no inline CP re-check
+(safety there rests on the verified negative "no UART path posts the energize event to a connector");
+a session reset zeroes the accumulated GFCI count (a live fault re-trips via EXTI); and a bench test
+(CP simulator + GFCI injection, no vehicle/mains) should confirm it empirically. Net: **keep the
+STM32 stock** — it is the certified, independent safety path — and still write the open ESP32 app
+**defensively** (it owns OCPP/UI and can deny or mis-request, just not force a close).
 
 ## 6. Firmware signing & install paths
 
@@ -160,8 +164,10 @@ image won't boot, so you couldn't swap-and-reflash. On today's unsigned units, t
 - **STM32 RDP level** — may make the main/power boards un-dumpable/un-reflashable (fine for the
   keep-it-stock plan; limits recovery).
 - **UART wire format** — not static; needs the live capture (§4).
-- **STM32 safety independence** — "leans safe-by-design, not proven"; residual risk if the open ESP
-  app misbehaves. Now re-traceable on the clean image (§2, §5).
+- ~~**STM32 safety independence**~~ — **RESOLVED (static): safe-by-design** — UART cannot force the
+  contactor closed; energization is gated by the STM32's own CP-pilot ADC + hardware GFCI (§5,
+  SECURITY-FINDINGS Part C). Remaining: a bench confirmation, and the usual "write the ESP app
+  defensively" discipline since it can still deny/mis-request.
 - ~~**Faithful STM image**~~ — **RESOLVED:** `firmware/spiffs_extract.py` produces the hole-free
   `mainboard/GRD077L-01.10.0.clean.bin` (sha256 `401f5a04…ef83ef67`). An SWD dump would still confirm
   the SPIFFS copy equals what runs on silicon.
