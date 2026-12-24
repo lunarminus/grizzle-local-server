@@ -2,7 +2,8 @@
 
 A drop-in replacement for the Grizzl-E Connect cloud that runs on your own network.
 Nothing leaves your LAN: the charger talks to this container, and the
-[Home Assistant integration](../ha-grizzl-e-connect) talks to this container.
+[Home Assistant integration](https://github.com/mclare/grizzl_e-for-HA) talks to this container
+(for now with [a change that isn't released yet](#4-connect-home-assistant)).
 
 ```
  Grizzl-E Duo ──OCPP 1.6-J (WebSocket)──▶ grizzle-local ◀──REST (same API as the cloud)── Home Assistant
@@ -250,9 +251,16 @@ don't want the password and session token to cross the network in the clear.
 
 ## 4. Connect Home Assistant
 
-In the integration's *Add → Grizzl-E Connect account* step, set **Server URL** to
+The integration is [Grizzl-E EV](https://github.com/mclare/grizzl_e-for-HA). Its released version
+(1.7) reads the charger's own web page and can't use this server. That needs the **Server URL**
+setting from [mclare/grizzl_e-for-HA#51](https://github.com/mclare/grizzl_e-for-HA/pull/51), which
+isn't merged yet. Until it is released, copy `custom_components/grizzl_e` from
+[that pull request's branch](https://github.com/lunarminus/grizzl_e-for-HA/tree/self-hosted-server-url)
+into Home Assistant's `custom_components` folder and restart Home Assistant.
+
+When you add the integration, choose *Grizzl-E Connect cloud*, set **Server URL** to
 `http://<nas-ip>:9000` and log in with `GRIZZLE_API_EMAIL` / `GRIZZLE_API_PASSWORD`.
-Everything else (modes, current limit, schedules, rates, reboot, the card) works
+Everything else (modes, current limit, schedules, rates, reboot) works
 unchanged. Station ids are the charger serial, which is also the device identity, so
 a charger that was previously added through the cloud keeps the same entities when you
 switch.
