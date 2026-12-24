@@ -313,9 +313,9 @@ frozenlist==1.8.0 \
     # via
     #   aiohttp
     #   aiosignal
-holidays==0.109 \
-    --hash=sha256:7d39c910167116d41fa6aae18d5e72b4541700cdd37743d799c83db3419201b0 \
-    --hash=sha256:b1ebc71e8fdb62c7cbf043f781f19e2ea1c69c02ecff5c13dcfda4ebd1d3bb69
+holidays==0.111 \
+    --hash=sha256:5c3efd8f343c786df333e65b38d98661d584207349ebaaa75426131067ebb504 \
+    --hash=sha256:6e1708204b0abe0c919e6c71472f36abbcbb7aa2afbe895c31ecb041c2278b18
     # via -r requirements.in
 idna==3.20 \
     --hash=sha256:a7db850025b95ded1eae8a46181a1a6c56c92c96f0e2b005d9ff8dc0210cab44 \
