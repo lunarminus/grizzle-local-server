@@ -469,21 +469,16 @@ on 2026-11-08, connected through the DNS override:
   `Autostart` false, `SupportedFeatureProfiles` Core, FirmwareManagement, SmartCharging,
   RemoteTrigger.
 
-All of the above was established with the Python versions of the server (up to 0.8). The Rust
-server (0.9) is tested against the same pretend charger and its TLS listener offers the same
-protocol versions and ciphers, but it has not been connected to the real charger yet. After
-upgrading, the first thing to look for in the log is `TLS: handshake with … OK` followed by the
-charger's BootNotification.
+The details above were recorded with the Python versions of the server (up to 0.8). The Rust server
+(0.9) has since been run against the real charger too, and these work:
 
-Still to confirm, in order:
+- a full charging session;
+- changing the current limit, which changes what the car draws;
+- *Inactive* mode, which stops a running session;
+- *Schedule* mode, which starts and stops charging as a window opens and closes.
 
-1. An actual charging session (the test car was full, so the connector sat in
-   *SuspendedEV*): power and current readings, session energy and cost climbing.
-2. `SetChargingProfile` is accepted and the car's current actually changes
-   (`PUT /client/stations/{serial}/currentLimit`).
-3. *Inactive* mode: `RemoteStopTransaction` is accepted and the charger goes back to
-   *Preparing* rather than *Finishing → Available*.
-4. Schedule mode across a window boundary.
+Only a Duo has been tried. On another model, or after upgrading, the first thing to look for in the
+log is `TLS: handshake with … OK` followed by the charger's BootNotification.
 
 Open question: whether DataTransfer is ever used by this firmware (none seen so far; it
 would be logged and kept in the station's `dataTransfers`).
